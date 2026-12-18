@@ -1,0 +1,723 @@
+//! Video for Linux phones: mpv does the decoding and audio, GPUI draws the
+//! window, the video surface and all the touch controls.
+
+mod mpv;
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use denial_look::mobile::{GROUP_HEIGHT, ISLAND_GAP, TOUCH};
+use denial_look::{INSET, Look};
+use denial_look_gpui::input::TextInput;
+use denial_look_gpui::{
+    Icon, control_fill, glass_group, icon, island, island_run, say, solid,
+};
+use gpui::{
+    App, AsyncApp, Bounds, Context, Corners, Div, Entity, Focusable, Font, FontWeight, Hsla,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, RenderImage, SharedString,
+    Stateful, Task, TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions, canvas, div, point, prelude::*, px, relative, size,
+};
+use gpui_platform::application;
+
+use crate::mpv::{Command, Mpv, PlaybackState};
+
+const PAD: f32 = 14.0;
+
+pub struct VideoApp {
+    look: Look,
+    font: Font,
+    focus_handle: gpui::FocusHandle,
+    status_top: f32,
+
+    mpv: Mpv,
+    frame: Option<Arc<RenderImage>>,
+    state: PlaybackState,
+
+    url: Entity<TextInput>,
+    loaded: bool,
+    controls: bool,
+    show_open: bool,
+    show_prefs: bool,
+    render_width: u32,
+
+    scrubbing: Option<f64>,
+    seek_bounds: Rc<Cell<Bounds<Pixels>>>,
+    last_tap: Option<Instant>,
+
+    _ticker: Task<()>,
+    _subscriptions: Vec<gpui::Subscription>,
+}
+
+impl Focusable for VideoApp {
+    fn focus_handle(&self, _: &App) -> gpui::FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl VideoApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, initial: Option<String>) -> Self {
+        let look = Look::load();
+        let font = gpui::font(look.font_family(&cx.text_system().all_font_names()));
+        let (status_top, insets) =
+            denial_look_gpui::under_status_bar(window, cx, |this: &mut Self| &mut this.status_top);
+
+        let url = cx.new(|cx| TextInput::new(say("https://… or /path/to/video.mp4"), &look, 1, cx));
+
+        let mut view = Self {
+            look,
+            font,
+            focus_handle: cx.focus_handle(),
+            status_top,
+            mpv: Mpv::new(),
+            frame: None,
+            state: PlaybackState {
+                volume: 100.0,
+                speed: 1.0,
+                idle: true,
+                ..PlaybackState::default()
+            },
+            url,
+            loaded: false,
+            controls: true,
+            show_open: true,
+            show_prefs: false,
+            render_width: 1024,
+            scrubbing: None,
+            seek_bounds: Rc::new(Cell::new(Bounds::default())),
+            last_tap: None,
+            _ticker: cx.spawn(async move |this, cx| Self::tick_forever(this, cx).await),
+            _subscriptions: insets.into_iter().collect(),
+        };
+
+        let focus = view.url.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        if let Some(url) = initial {
+            view.url.update(cx, |input, cx| input.set_text(url, cx));
+            view.open_media(cx);
+        }
+        view
+    }
+
+    // ---------------------------------------------------------- state
+
+    async fn tick_forever(this: WeakEntity<Self>, cx: &mut AsyncApp) {
+        loop {
+            let wait = match this.update(cx, |view, _| view.wait()) {
+                Ok(wait) => wait,
+                Err(_) => return,
+            };
+            cx.background_executor().timer(wait).await;
+            if this.update(cx, |view, cx| view.tick(cx)).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn wait(&self) -> Duration {
+        if self.state.paused || self.state.idle {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(16)
+        }
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if let Some(frame) = self.mpv.poll_frame() {
+            self.frame = Some(frame);
+            changed = true;
+        }
+        let state = self.mpv.state();
+        if state != self.state {
+            self.state = state;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn open_media(&mut self, cx: &mut Context<Self>) {
+        let url = self.url.read(cx).text().trim().to_owned();
+        if url.is_empty() {
+            return;
+        }
+        self.mpv.send(Command::Load(url));
+        self.loaded = true;
+        self.show_open = false;
+        self.controls = true;
+        cx.notify();
+    }
+
+    fn tap_video(&mut self, window: &mut Window) {
+        let now = Instant::now();
+        let double = self
+            .last_tap
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(350));
+        self.last_tap = if double { None } else { Some(now) };
+        if double {
+            window.toggle_fullscreen();
+        } else {
+            self.controls = !self.controls;
+        }
+    }
+
+    fn update_scrub(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let bounds = self.seek_bounds.get();
+        let width = f32::from(bounds.size.width);
+        if width <= 0.0 {
+            return;
+        }
+        let fraction = ((f32::from(position.x) - f32::from(bounds.origin.x)) / width).clamp(0.0, 1.0);
+        self.scrubbing = Some(f64::from(fraction) * self.state.duration.max(0.0));
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------- pieces
+
+    fn secondary_color(&self) -> Hsla {
+        solid(self.look.palette.secondary)
+    }
+
+    fn label(&self, text: &'static str) -> Div {
+        div()
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(solid(self.look.accent_text))
+            .child(say(text.to_uppercase()))
+    }
+
+    fn secondary(&self, text: impl Into<SharedString>, size: f32) -> Div {
+        div()
+            .text_size(px(size))
+            .text_color(self.secondary_color())
+            .child(text.into())
+    }
+
+    fn play_glyph(&self, playing: bool, ink: Hsla) -> gpui::AnyElement {
+        if playing {
+            div()
+                .flex()
+                .gap(px(5.))
+                .child(div().w(px(6.)).h(px(22.)).rounded(px(2.)).bg(ink))
+                .child(div().w(px(6.)).h(px(22.)).rounded(px(2.)).bg(ink))
+                .into_any_element()
+        } else {
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let center = bounds.center();
+                    let side = f32::from(bounds.size.width.min(bounds.size.height));
+                    let mut path = gpui::PathBuilder::fill();
+                    path.move_to(point(center.x - px(side * 0.16), center.y - px(side * 0.24)));
+                    path.line_to(point(center.x + px(side * 0.24), center.y));
+                    path.line_to(point(center.x - px(side * 0.16), center.y + px(side * 0.24)));
+                    path.close();
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, ink);
+                    }
+                },
+            )
+            .size(px(26.))
+            .into_any_element()
+        }
+    }
+
+    fn round_button(
+        &self,
+        id: &'static str,
+        glyph: Icon,
+        cx: &mut Context<Self>,
+        on: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .size(px(40.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(control_fill(&self.look))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                on(this, cx);
+                cx.notify();
+            }))
+            .child(icon(glyph, px(20.), solid(self.look.palette.foreground)))
+    }
+
+    fn text_button(
+        &self,
+        id: &'static str,
+        text: &'static str,
+        cx: &mut Context<Self>,
+        on: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .h(px(40.))
+            .px(px(12.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(control_fill(&self.look))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .child(say(text))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                on(this, cx);
+                cx.notify();
+            }))
+    }
+
+    fn format_time(seconds: f64) -> String {
+        let seconds = seconds.max(0.0) as u64;
+        let hours = seconds / 3600;
+        let minutes = (seconds % 3600) / 60;
+        let rest = seconds % 60;
+        if hours > 0 {
+            format!("{hours}:{minutes:02}:{rest:02}")
+        } else {
+            format!("{minutes}:{rest:02}")
+        }
+    }
+
+    // ---------------------------------------------------------- video
+
+    fn video_surface(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let frame = self.frame.clone();
+        div()
+            .id("video-surface")
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, _cx| {
+                    this.tap_video(window);
+                }),
+            )
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let Some(image) = &frame else {
+                            return;
+                        };
+                        let dimensions = image.size(0);
+                        let (image_w, image_h) = (dimensions.width.0 as f32, dimensions.height.0 as f32);
+                        if image_w <= 0.0 || image_h <= 0.0 {
+                            return;
+                        }
+                        let (box_w, box_h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                        if box_w <= 0.0 || box_h <= 0.0 {
+                            return;
+                        }
+                        let scale = (box_w / image_w).min(box_h / image_h);
+                        let (width, height) = (image_w * scale, image_h * scale);
+                        let destination = Bounds {
+                            origin: point(
+                                px(f32::from(bounds.origin.x) + (box_w - width) / 2.0),
+                                px(f32::from(bounds.origin.y) + (box_h - height) / 2.0),
+                            ),
+                            size: size(px(width), px(height)),
+                        };
+                        let _ = window.paint_image(
+                            destination,
+                            destination,
+                            Corners::default(),
+                            image.clone(),
+                            0,
+                            false,
+                        );
+                    },
+                )
+                .size_full(),
+            )
+    }
+
+    // ---------------------------------------------------------- controls
+
+    fn seek_bar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let duration = self.state.duration.max(0.001);
+        let position = self.scrubbing.unwrap_or(self.state.time);
+        let fraction = (position / duration).clamp(0.0, 1.0) as f32;
+        let seek_bounds = self.seek_bounds.clone();
+
+        div()
+            .id("seek-bar")
+            .h(px(36.))
+            .w_full()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.update_scrub(event.position, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if this.scrubbing.is_some() {
+                    this.update_scrub(event.position, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(position) = this.scrubbing.take() {
+                        this.mpv.send(Command::Seek(position));
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(control_fill(&self.look))
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .bg(solid(self.look.accent))
+                            .w(relative(fraction)),
+                    ),
+            )
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bar_bounds, _, _, _| {
+                        seek_bounds.set(bar_bounds);
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0(),
+            )
+    }
+
+    fn transport(&self, cx: &mut Context<Self>) -> Div {
+        let playing = !self.state.paused;
+        let ink = solid(self.look.on_accent);
+        let time = self.scrubbing.unwrap_or(self.state.time);
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .text_color(self.secondary_color())
+                    .child(say(format!(
+                        "{} / {}",
+                        Self::format_time(time),
+                        Self::format_time(self.state.duration)
+                    ))),
+            )
+            .child(self.text_button("rewind", "−10s", cx, |this, _| {
+                this.mpv.send(Command::SeekBy(-10.0))
+            }))
+            .child(
+                div()
+                    .id("play-pause")
+                    .size(px(56.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(solid(self.look.accent))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, _| {
+                        this.mpv.send(Command::TogglePause);
+                    }))
+                    .child(self.play_glyph(playing, ink)),
+            )
+            .child(self.text_button("forward", "+10s", cx, |this, _| {
+                this.mpv.send(Command::SeekBy(10.0))
+            }))
+            .child(self.round_button("mute", if self.state.muted { Icon::Mute } else { Icon::Speaker }, cx, |this, _| {
+                this.mpv.send(Command::ToggleMute)
+            }))
+    }
+
+    fn top_bar(&self, cx: &mut Context<Self>) -> Div {
+        let title: SharedString = if self.state.title.is_empty() {
+            "Video".into()
+        } else {
+            self.state.title.clone().into()
+        };
+        div()
+            .absolute()
+            .top(px(self.status_top + INSET))
+            .left(px(INSET))
+            .right(px(INSET))
+            .h(px(GROUP_HEIGHT))
+            .child(
+                glass_group(&self.look)
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(14.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(17.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(self.round_button("open", Icon::Archive, cx, |this, _| {
+                        this.show_open = !this.show_open;
+                        this.show_prefs = false;
+                    }))
+                    .child(self.round_button("prefs", Icon::Settings, cx, |this, _| {
+                        this.show_prefs = !this.show_prefs;
+                        this.show_open = false;
+                    })),
+            )
+    }
+
+    fn open_panel(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .absolute()
+            .top(px(self.status_top + INSET + GROUP_HEIGHT + 12.))
+            .left(px(INSET))
+            .right(px(INSET))
+            .child(
+                island(&self.look)
+                    .p(px(PAD))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(self.label("Open Media"))
+                    .child(
+                        island_run(&self.look)
+                            .h(px(TOUCH))
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .child(self.url.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("open-button")
+                                    .h(px(40.))
+                                    .px(px(18.))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(solid(self.look.accent))
+                                    .text_color(solid(self.look.on_accent))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .child(say("Open"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_media(cx))),
+                            ),
+                    ),
+            )
+    }
+
+    fn preferences(&self, cx: &mut Context<Self>) -> Div {
+        let speed = self.state.speed;
+        let hwdec = if self.state.hwdec.is_empty() {
+            "not active".to_owned()
+        } else {
+            self.state.hwdec.clone()
+        };
+
+        div()
+            .absolute()
+            .top(px(self.status_top + INSET + GROUP_HEIGHT + 12.))
+            .left(px(INSET))
+            .right(px(INSET))
+            .flex()
+            .flex_col()
+            .gap(px(ISLAND_GAP))
+            .child(
+                island(&self.look)
+                    .p(px(PAD))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(self.label("Playback"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .children([0.5f64, 1.0, 1.25, 1.5, 2.0].into_iter().map(|value| {
+                                let selected = (speed - value).abs() < 0.001;
+                                div()
+                                    .id(("speed", (value * 100.0) as usize))
+                                    .px(px(12.))
+                                    .h(px(36.))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .when(selected, |chip| {
+                                        chip.bg(solid(self.look.accent))
+                                            .text_color(solid(self.look.on_accent))
+                                    })
+                                    .when(!selected, |chip| chip.bg(control_fill(&self.look)))
+                                    .child(say(format!("{value}×")))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mpv.send(Command::SetSpeed(value));
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(self.text_button("audio-track", "Audio Track", cx, |this, _| {
+                                this.mpv.send(Command::CycleAudio)
+                            }))
+                            .child(self.text_button("subtitle-track", "Subtitle", cx, |this, _| {
+                                this.mpv.send(Command::CycleSubtitle)
+                            }))
+                            .child(self.text_button("volume-down", "Vol −", cx, |this, _| {
+                                this.mpv.send(Command::SetVolume((this.state.volume - 5.0).max(0.0)))
+                            }))
+                            .child(self.text_button("volume-up", "Vol +", cx, |this, _| {
+                                this.mpv.send(Command::SetVolume((this.state.volume + 5.0).min(130.0)))
+                            })),
+                    ),
+            )
+            .child(
+                island(&self.look)
+                    .p(px(PAD))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(self.label("Video"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(self.secondary("Render Width", 14.))
+                            .child(div().flex_1())
+                            .child(self.text_button("render-down", "−", cx, |this, _| {
+                                this.render_width = (this.render_width - 64).clamp(320, 1920);
+                                this.mpv.send(Command::SetMaxWidth(this.render_width));
+                            }))
+                            .child(say(format!("{} px", self.render_width)))
+                            .child(self.text_button("render-up", "+", cx, |this, _| {
+                                this.render_width = (this.render_width + 64).clamp(320, 1920);
+                                this.mpv.send(Command::SetMaxWidth(this.render_width));
+                            })),
+                    )
+                    .child(self.secondary(format!("Hardware decode: {hwdec}"), 13.))
+                    .child(self.secondary(
+                        "Lower the render width if playback stutters. Video is scaled up by the GPU.",
+                        12.,
+                    )),
+            )
+            .child(
+                island(&self.look)
+                    .p(px(PAD))
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(self.secondary("Video 0.1.0 · mpv backend", 12.))
+                    .child(self.secondary("GPUI frontend", 12.)),
+            )
+    }
+
+    fn bottom_controls(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .absolute()
+            .left(px(INSET))
+            .right(px(INSET))
+            .bottom(px(INSET))
+            .child(
+                glass_group(&self.look)
+                    .p(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(self.seek_bar(cx))
+                    .child(self.transport(cx)),
+            )
+    }
+}
+
+impl Render for VideoApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .relative()
+            .key_context("VideoApp")
+            .track_focus(&self.focus_handle)
+            .bg(gpui::rgb(0x000000))
+            .font(self.font.clone())
+            .text_color(solid(self.look.palette.foreground))
+            .child(self.video_surface(cx))
+            .when(!self.loaded && self.state.idle, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .top(px(self.status_top + INSET))
+                        .left(px(INSET))
+                        .right(px(INSET))
+                        .text_size(px(13.))
+                        .text_color(solid(self.look.palette.secondary))
+                        .child(say("Open a file or stream with the archive button.")),
+                )
+            })
+            .when(self.controls || !self.loaded, |root| root.child(self.top_bar(cx)))
+            .when(self.show_open, |root| root.child(self.open_panel(cx)))
+            .when(self.show_prefs, |root| root.child(self.preferences(cx)))
+            .when(self.loaded && self.controls, |root| root.child(self.bottom_controls(cx)))
+    }
+}
+
+fn main() {
+    // A media path or URL can be passed on the command line.
+    let initial = std::env::args().nth(1);
+
+    application()
+        .with_assets(denial_look_gpui::Assets)
+        .run(|cx: &mut App| {
+            denial_look_gpui::zoom_app(denial_look::Surface::Window);
+            denial_look_gpui::input::bind_keys(cx);
+
+            let bounds = Bounds::centered(None, size(px(540.), px(1100.)), cx);
+            let opened = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Video".into()),
+                        ..Default::default()
+                    }),
+                    app_id: Some("io.github.coffeecode3d.Video".into()),
+                    ..Default::default()
+                },
+                move |window, cx| cx.new(move |cx| VideoApp::new(window, cx, initial)),
+            );
+            opened.detach();
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
+            cx.activate(true);
+        });
+}

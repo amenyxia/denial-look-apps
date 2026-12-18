@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Video
+Comment=Play local and network video with mpv
+Exec=/usr/lib/video/video-player-gpui
+Icon=io.github.coffeecode3d.Video
+Terminal=false
+Categories=AudioVideo;Video;Player;Network;
+Keywords=video;player;mpv;stream;movie;
+StartupNotify=true
