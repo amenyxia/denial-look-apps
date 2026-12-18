@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Audio Share
+Comment=Listen to audio streamed from an Audio Share server
+Exec=/usr/lib/audio-share/audio-share-gpui
+Icon=io.github.mkckr0.AudioShare
+Terminal=false
+Categories=AudioVideo;Audio;Player;Network;
+Keywords=audio;stream;share;music;
+StartupNotify=true

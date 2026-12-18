@@ -1,0 +1,25 @@
+[workspace]
+members = ["apps/audio-share", "apps/clockwork"]
+resolver = "3"
+
+# Denial's UI toolkit is not on crates.io: these are sibling checkouts of
+#   ../gpui          https://github.com/denialwm/gpui
+#   ../denial-apps   https://github.com/denialwm/denial-apps
+[workspace.dependencies]
+denial-look = { path = "../denial-apps/libraries/denial-look" }
+denial-look-gpui = { path = "../denial-apps/libraries/denial-look-gpui" }
+gpui = { path = "../gpui/crates/gpui" }
+gpui_platform = { path = "../gpui/crates/gpui_platform" }
+async-io = "2.6"
+futures-lite = "2.6"
+jiff = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zbus = "5"
+async-channel = "2"
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

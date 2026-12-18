@@ -1,0 +1,16 @@
+[package]
+name = "audio-share-gpui"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+denial-look.workspace = true
+denial-look-gpui.workspace = true
+gpui.workspace = true
+gpui_platform = { workspace = true, features = ["wayland"] }
+libc.workspace = true
+zbus.workspace = true
+async-channel.workspace = true
+async-io.workspace = true
