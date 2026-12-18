@@ -168,7 +168,7 @@ impl VideoApp {
         cx.notify();
     }
 
-    fn tap_video(&mut self, position: Point<Pixels>) {
+    fn tap_video(&mut self, window: &mut Window, position: Point<Pixels>) {
         let now = Instant::now();
         let double = self
             .last_tap
@@ -176,7 +176,7 @@ impl VideoApp {
         self.last_tap = if double { None } else { Some(now) };
 
         if double {
-            // Double tap on the left half seeks back, the right half forward.
+            // Double tap: sides seek, the middle toggles fullscreen.
             let bounds = self.video_bounds.get();
             let width = f32::from(bounds.size.width);
             let fraction = if width > 0.0 {
@@ -184,10 +184,14 @@ impl VideoApp {
             } else {
                 0.5
             };
-            let step = self.settings.seek_step;
-            let delta = if fraction < 0.5 { -step } else { step };
-            self.mpv.send(Command::SeekBy(delta));
-            self.seek_feedback = Some((delta, Instant::now()));
+            if fraction < 0.3 || fraction > 0.7 {
+                let step = self.settings.seek_step;
+                let delta = if fraction < 0.3 { -step } else { step };
+                self.mpv.send(Command::SeekBy(delta));
+                self.seek_feedback = Some((delta, Instant::now()));
+            } else {
+                window.toggle_fullscreen();
+            }
         } else {
             self.controls = !self.controls;
         }
@@ -325,8 +329,8 @@ impl VideoApp {
             .size_full()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _window, _cx| {
-                    this.tap_video(event.position);
+                cx.listener(|this, event: &MouseDownEvent, window, _cx| {
+                    this.tap_video(window, event.position);
                 }),
             )
             .child(
@@ -377,9 +381,17 @@ impl VideoApp {
         let fraction = (position / duration).clamp(0.0, 1.0) as f32;
         let seek_bounds = self.seek_bounds.clone();
 
+        let scrubbing = self.scrubbing.is_some();
+        let commit = move |this: &mut Self, cx: &mut Context<Self>| {
+            if let Some(position) = this.scrubbing.take() {
+                this.mpv.send(Command::Seek(position));
+            }
+            cx.notify();
+        };
+
         div()
             .id("seek-bar")
-            .h(px(36.))
+            .h(px(48.))
             .w_full()
             .flex()
             .items_center()
@@ -397,18 +409,17 @@ impl VideoApp {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if let Some(position) = this.scrubbing.take() {
-                        this.mpv.send(Command::Seek(position));
-                    }
-                    cx.notify();
-                }),
+                cx.listener(move |this, _, _, cx| commit(this, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| commit(this, cx)),
             )
             .child(
                 div()
                     .relative()
                     .w_full()
-                    .h(px(6.))
+                    .h(px(if scrubbing { 12. } else { 6. }))
                     .rounded_full()
                     .bg(control_fill(&self.look))
                     .child(
@@ -417,7 +428,20 @@ impl VideoApp {
                             .rounded_full()
                             .bg(solid(self.look.accent))
                             .w(relative(fraction)),
-                    ),
+                    )
+                    .when(scrubbing, |bar| {
+                        bar.child(
+                            div()
+                                .absolute()
+                                .left(relative(fraction))
+                                .ml(px(-11.))
+                                .size(px(22.))
+                                .rounded_full()
+                                .bg(solid(self.look.accent))
+                                .border(px(3.))
+                                .border_color(solid(self.look.on_accent)),
+                        )
+                    }),
             )
             .child(
                 canvas(
@@ -858,8 +882,8 @@ impl Render for VideoApp {
                         .bottom_0()
                         .flex()
                         .items_center()
-                        .when(delta < 0.0, |layer| layer.left_0().pl(px(40.)))
-                        .when(delta > 0.0, |layer| layer.right_0().pr(px(40.)))
+                        .when(delta < 0.0, |layer| layer.left_0().pl(px(96.)))
+                        .when(delta > 0.0, |layer| layer.right_0().pr(px(96.)))
                         .child(
                             div()
                                 .h(px(72.))
