@@ -7,9 +7,13 @@ Rust + [GPUI](https://github.com/denialwm/gpui) and the
 islands, glass, chips and the shared icons - so it looks and opens like the
 phone's built-in apps.
 
-It speaks the same protocol as the Android app and the C++ client in `../src`,
-and plays the stream through ALSA, preferring PipeWire/PulseAudio so the system
-volume and headphone routing apply.
+It speaks the same protocol as the Android app and the original Audio Share
+project, and plays the stream through ALSA, preferring PipeWire/PulseAudio so
+the system volume and headphone routing apply.
+
+| Home | Playing |
+| --- | --- |
+| ![Home](docs/home.png) | ![Playing](docs/playing.png) |
 
 ## Building
 
