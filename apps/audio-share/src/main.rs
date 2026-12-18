@@ -233,6 +233,7 @@ impl AudioShare {
                 latency: self.latency,
                 retry_delay: self.retry_delay,
                 auto_reconnect: self.auto_reconnect,
+                wallpaper_background: self.saved.wallpaper_background,
             };
             self.saved.save();
         }
@@ -581,6 +582,17 @@ impl AudioShare {
                     cx,
                     |this, cx| this.flip_reconnect(cx),
                 ))
+                .child(self.toggle_row(
+                    "Use wallpaper background",
+                    "background-toggle",
+                    self.saved.wallpaper_background,
+                    cx,
+                    |this, cx| {
+                        this.saved.wallpaper_background = !this.saved.wallpaper_background;
+                        this.saved.save();
+                        cx.notify();
+                    },
+                ))
                 .child(self.stepper(
                     "Retry Delay",
                     format!("{} s", self.retry_delay),
@@ -655,7 +667,11 @@ impl Render for AudioShare {
             .relative()
             .key_context("AudioShare")
             .track_focus(&self.focus_handle)
-            .bg(backing(&self.look))
+            .bg(if self.saved.wallpaper_background {
+                backing(&self.look)
+            } else {
+                solid(0x000000)
+            })
             .font(self.font.clone())
             .text_color(solid(self.look.palette.foreground))
             .child(content)

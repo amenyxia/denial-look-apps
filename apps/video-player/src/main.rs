@@ -1,6 +1,7 @@
 //! Video for Linux phones: mpv does the decoding and audio, GPUI draws the
 //! window, the video surface and all the touch controls.
 
+mod config;
 mod mpv;
 
 use std::cell::Cell;
@@ -12,7 +13,7 @@ use denial_look::mobile::{GROUP_HEIGHT, ISLAND_GAP, TOUCH};
 use denial_look::{INSET, Look};
 use denial_look_gpui::input::TextInput;
 use denial_look_gpui::{
-    Icon, control_fill, glass_group, icon, island, island_run, say, solid,
+    Icon, backing, control_fill, glass_group, icon, island, island_run, say, solid,
 };
 use gpui::{
     App, AsyncApp, Bounds, Context, Corners, Div, Entity, Focusable, Font, FontWeight, Hsla,
@@ -22,6 +23,7 @@ use gpui::{
 };
 use gpui_platform::application;
 
+use crate::config::Settings;
 use crate::mpv::{Command, Mpv, PlaybackState};
 
 const PAD: f32 = 14.0;
@@ -37,14 +39,16 @@ pub struct VideoApp {
     state: PlaybackState,
 
     url: Entity<TextInput>,
+    settings: Settings,
     loaded: bool,
     controls: bool,
     show_open: bool,
     show_prefs: bool,
-    render_width: u32,
 
     scrubbing: Option<f64>,
     seek_bounds: Rc<Cell<Bounds<Pixels>>>,
+    video_bounds: Rc<Cell<Bounds<Pixels>>>,
+    seek_feedback: Option<(f64, Instant)>,
     last_tap: Option<Instant>,
 
     _ticker: Task<()>,
@@ -65,6 +69,8 @@ impl VideoApp {
             denial_look_gpui::under_status_bar(window, cx, |this: &mut Self| &mut this.status_top);
 
         let url = cx.new(|cx| TextInput::new(say("https://… or /path/to/video.mp4"), &look, 1, cx));
+        let settings = Settings::load();
+        let (render_width, hwdec) = (settings.render_width, settings.hwdec);
 
         let mut view = Self {
             look,
@@ -80,13 +86,15 @@ impl VideoApp {
                 ..PlaybackState::default()
             },
             url,
+            settings,
             loaded: false,
             controls: true,
             show_open: true,
             show_prefs: false,
-            render_width: 1024,
             scrubbing: None,
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
+            video_bounds: Rc::new(Cell::new(Bounds::default())),
+            seek_feedback: None,
             last_tap: None,
             _ticker: cx.spawn(async move |this, cx| Self::tick_forever(this, cx).await),
             _subscriptions: insets.into_iter().collect(),
@@ -94,6 +102,8 @@ impl VideoApp {
 
         let focus = view.url.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        view.mpv.send(Command::SetMaxWidth(render_width));
+        view.mpv.send(Command::SetHwdec(hwdec));
         if let Some(url) = initial {
             view.url.update(cx, |input, cx| input.set_text(url, cx));
             view.open_media(cx);
@@ -135,6 +145,12 @@ impl VideoApp {
             self.state = state;
             changed = true;
         }
+        if let Some((_, at)) = self.seek_feedback {
+            if at.elapsed() > Duration::from_millis(700) {
+                self.seek_feedback = None;
+                changed = true;
+            }
+        }
         if changed {
             cx.notify();
         }
@@ -152,14 +168,26 @@ impl VideoApp {
         cx.notify();
     }
 
-    fn tap_video(&mut self, window: &mut Window) {
+    fn tap_video(&mut self, position: Point<Pixels>) {
         let now = Instant::now();
         let double = self
             .last_tap
             .is_some_and(|last| now.duration_since(last) < Duration::from_millis(350));
         self.last_tap = if double { None } else { Some(now) };
+
         if double {
-            window.toggle_fullscreen();
+            // Double tap on the left half seeks back, the right half forward.
+            let bounds = self.video_bounds.get();
+            let width = f32::from(bounds.size.width);
+            let fraction = if width > 0.0 {
+                ((f32::from(position.x) - f32::from(bounds.origin.x)) / width).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let step = self.settings.seek_step;
+            let delta = if fraction < 0.5 { -step } else { step };
+            self.mpv.send(Command::SeekBy(delta));
+            self.seek_feedback = Some((delta, Instant::now()));
         } else {
             self.controls = !self.controls;
         }
@@ -291,19 +319,21 @@ impl VideoApp {
 
     fn video_surface(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let frame = self.frame.clone();
+        let video_bounds = self.video_bounds.clone();
         div()
             .id("video-surface")
             .size_full()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, _cx| {
-                    this.tap_video(window);
+                cx.listener(|this, event: &MouseDownEvent, _window, _cx| {
+                    this.tap_video(event.position);
                 }),
             )
             .child(
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
+                        video_bounds.set(bounds);
                         let Some(image) = &frame else {
                             return;
                         };
@@ -408,11 +438,11 @@ impl VideoApp {
         let playing = !self.state.paused;
         let ink = solid(self.look.on_accent);
         let time = self.scrubbing.unwrap_or(self.state.time);
+        let step = self.settings.seek_step;
 
         div()
             .flex()
             .items_center()
-            .gap(px(8.))
             .child(
                 div()
                     .flex_1()
@@ -425,30 +455,60 @@ impl VideoApp {
                         Self::format_time(self.state.duration)
                     ))),
             )
-            .child(self.text_button("rewind", "−10s", cx, |this, _| {
-                this.mpv.send(Command::SeekBy(-10.0))
-            }))
             .child(
                 div()
-                    .id("play-pause")
-                    .size(px(56.))
-                    .rounded_full()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .bg(solid(self.look.accent))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, _| {
-                        this.mpv.send(Command::TogglePause);
+                    .gap(px(8.))
+                    .child(self.text_button("rewind", "−10s", cx, move |this, _| {
+                        this.mpv.send(Command::SeekBy(-step))
                     }))
-                    .child(self.play_glyph(playing, ink)),
+                    .child(
+                        div()
+                            .id("play-pause")
+                            .size(px(56.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(solid(self.look.accent))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.mpv.send(Command::TogglePause);
+                            }))
+                            .child(self.play_glyph(playing, ink)),
+                    )
+                    .child(self.text_button("forward", "+10s", cx, move |this, _| {
+                        this.mpv.send(Command::SeekBy(step))
+                    })),
             )
-            .child(self.text_button("forward", "+10s", cx, |this, _| {
-                this.mpv.send(Command::SeekBy(10.0))
-            }))
-            .child(self.round_button("mute", if self.state.muted { Icon::Mute } else { Icon::Speaker }, cx, |this, _| {
-                this.mpv.send(Command::ToggleMute)
-            }))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.round_button(
+                        "mute",
+                        if self.state.muted { Icon::Mute } else { Icon::Speaker },
+                        cx,
+                        |this, _| this.mpv.send(Command::ToggleMute),
+                    ))
+                    .child(
+                        div()
+                            .id("fullscreen")
+                            .size(px(40.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(control_fill(&self.look))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|_, _, window, _| window.toggle_fullscreen()))
+                            .child(icon(Icon::FitScreen, px(20.), solid(self.look.palette.foreground))),
+                    ),
+            )
     }
 
     fn top_bar(&self, cx: &mut Context<Self>) -> Div {
@@ -487,6 +547,50 @@ impl VideoApp {
                         this.show_open = false;
                     })),
             )
+    }
+
+    fn toggle_row(
+        &self,
+        title: &'static str,
+        id: &'static str,
+        on: bool,
+        cx: &mut Context<Self>,
+        flip: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .child(div().flex_1().text_size(px(15.)).child(say(title)))
+            .child(self.toggle(id, on, cx, flip))
+    }
+
+    fn toggle(
+        &self,
+        id: &'static str,
+        on: bool,
+        cx: &mut Context<Self>,
+        flip: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let (track, knob) = if on {
+            (solid(self.look.accent), solid(self.look.on_accent))
+        } else {
+            (control_fill(&self.look), self.secondary_color())
+        };
+        div()
+            .id(id)
+            .w(px(45.))
+            .h(px(26.))
+            .p(px(3.))
+            .flex()
+            .when(on, |toggle| toggle.justify_end())
+            .rounded_full()
+            .bg(track)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                flip(this, cx);
+                cx.notify();
+            }))
+            .child(div().size(px(20.)).rounded_full().bg(knob))
     }
 
     fn open_panel(&self, cx: &mut Context<Self>) -> Div {
@@ -587,6 +691,37 @@ impl VideoApp {
                     .child(
                         div()
                             .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(self.secondary("Double-tap seek", 14.))
+                            .child(div().flex_1())
+                            .children([5.0f64, 10.0, 15.0, 30.0].into_iter().map(|value| {
+                                let selected = (self.settings.seek_step - value).abs() < 0.001;
+                                div()
+                                    .id(("seek-step", value as usize))
+                                    .px(px(10.))
+                                    .h(px(32.))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(13.))
+                                    .when(selected, |chip| {
+                                        chip.bg(solid(self.look.accent))
+                                            .text_color(solid(self.look.on_accent))
+                                    })
+                                    .when(!selected, |chip| chip.bg(control_fill(&self.look)))
+                                    .child(say(format!("{value:.0}s")))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.seek_step = value;
+                                        this.settings.save();
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
                             .flex_wrap()
                             .gap(px(8.))
                             .child(self.text_button("audio-track", "Audio Track", cx, |this, _| {
@@ -618,20 +753,42 @@ impl VideoApp {
                             .child(self.secondary("Render Width", 14.))
                             .child(div().flex_1())
                             .child(self.text_button("render-down", "−", cx, |this, _| {
-                                this.render_width = (this.render_width - 64).clamp(320, 1920);
-                                this.mpv.send(Command::SetMaxWidth(this.render_width));
+                                this.settings.render_width = (this.settings.render_width - 64).clamp(320, 1920);
+                                this.mpv.send(Command::SetMaxWidth(this.settings.render_width));
+                                this.settings.save();
                             }))
-                            .child(say(format!("{} px", self.render_width)))
+                            .child(say(format!("{} px", self.settings.render_width)))
                             .child(self.text_button("render-up", "+", cx, |this, _| {
-                                this.render_width = (this.render_width + 64).clamp(320, 1920);
-                                this.mpv.send(Command::SetMaxWidth(this.render_width));
+                                this.settings.render_width = (this.settings.render_width + 64).clamp(320, 1920);
+                                this.mpv.send(Command::SetMaxWidth(this.settings.render_width));
+                                this.settings.save();
                             })),
                     )
-                    .child(self.secondary(format!("Hardware decode: {hwdec}"), 13.))
+                    .child(self.toggle_row("Hardware Decode", "hwdec-toggle", self.settings.hwdec, cx, |this, cx| {
+                        this.settings.hwdec = !this.settings.hwdec;
+                        this.settings.save();
+                        this.mpv.send(Command::SetHwdec(this.settings.hwdec));
+                        cx.notify();
+                    }))
+                    .child(self.secondary(format!("Current decoder: {hwdec}"), 13.))
                     .child(self.secondary(
                         "Lower the render width if playback stutters. Video is scaled up by the GPU.",
                         12.,
                     )),
+            )
+            .child(
+                island(&self.look)
+                    .p(px(PAD))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(self.label("Appearance"))
+                    .child(self.toggle_row("Use wallpaper background", "background-toggle", self.settings.system_background, cx, |this, cx| {
+                        this.settings.system_background = !this.settings.system_background;
+                        this.settings.save();
+                        cx.notify();
+                    }))
+                    .child(self.secondary("Off keeps the player black, like Clockwork.", 12.)),
             )
             .child(
                 island(&self.look)
@@ -669,7 +826,11 @@ impl Render for VideoApp {
             .relative()
             .key_context("VideoApp")
             .track_focus(&self.focus_handle)
-            .bg(gpui::rgb(0x000000))
+            .bg(if self.settings.system_background {
+                backing(&self.look)
+            } else {
+                solid(0x000000)
+            })
             .font(self.font.clone())
             .text_color(solid(self.look.palette.foreground))
             .child(self.video_surface(cx))
@@ -689,12 +850,46 @@ impl Render for VideoApp {
             .when(self.show_open, |root| root.child(self.open_panel(cx)))
             .when(self.show_prefs, |root| root.child(self.preferences(cx)))
             .when(self.loaded && self.controls, |root| root.child(self.bottom_controls(cx)))
+            .when_some(self.seek_feedback.map(|(delta, _)| delta), |root, delta| {
+                root.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .when(delta < 0.0, |layer| layer.left_0().pl(px(40.)))
+                        .when(delta > 0.0, |layer| layer.right_0().pr(px(40.)))
+                        .child(
+                            div()
+                                .h(px(72.))
+                                .px(px(20.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(solid(0x000000).opacity(0.65))
+                                .text_size(px(20.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(say(if delta < 0.0 {
+                                    format!("−{:.0}s", delta.abs())
+                                } else {
+                                    format!("+{delta:.0}s")
+                                })),
+                        ),
+                )
+            })
     }
 }
 
 fn main() {
-    // A media path or URL can be passed on the command line.
-    let initial = std::env::args().nth(1);
+    // A media path or URL can be passed on the command line. File managers
+    // hand us file:// URIs through the desktop entry, so unwrap those.
+    let initial = std::env::args().nth(1).map(|arg| {
+        arg.strip_prefix("file://")
+            .map(std::string::ToString::to_string)
+            .unwrap_or(arg)
+    });
 
     application()
         .with_assets(denial_look_gpui::Assets)

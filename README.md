@@ -10,6 +10,7 @@ the same icons, motion and typography.
 | --- | --- |
 | [`audio-share`](apps/audio-share) | Client for [Audio Share](https://github.com/mkckr0/audio-share): listens to a server's audio over the network, with MPRIS so Denial's media card and lock screen control it. |
 | [`clockwork`](apps/clockwork) | Clocks, alarms with a background daemon, timer and stopwatch. |
+| [`video-player`](apps/video-player) | Video player with a libmpv backend and a GPUI frontend: local files and network URLs, touch controls, scrubbing and preferences. |
 
 ## Building
 

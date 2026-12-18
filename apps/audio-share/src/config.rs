@@ -12,6 +12,7 @@ pub struct Saved {
     pub latency: u32,
     pub retry_delay: u32,
     pub auto_reconnect: bool,
+    pub wallpaper_background: bool,
 }
 
 impl Default for Saved {
@@ -25,6 +26,7 @@ impl Default for Saved {
             latency: 200,
             retry_delay: 2,
             auto_reconnect: true,
+            wallpaper_background: false,
         }
     }
 }
@@ -56,6 +58,7 @@ impl Saved {
                 "latency" => saved.latency = value.parse().unwrap_or(200),
                 "retry_delay" => saved.retry_delay = value.parse().unwrap_or(2),
                 "auto_reconnect" => saved.auto_reconnect = value != "false",
+                "wallpaper_background" => saved.wallpaper_background = value == "true",
                 _ => {}
             }
         }
@@ -78,7 +81,7 @@ impl Saved {
             self.device.as_str()
         };
         let text = format!(
-            "host={}\nport={}\ndevice={}\nvolume={}\nmuted={}\nlatency={}\nretry_delay={}\nauto_reconnect={}\n",
+            "host={}\nport={}\ndevice={}\nvolume={}\nmuted={}\nlatency={}\nretry_delay={}\nauto_reconnect={}\nwallpaper_background={}\n",
             self.host,
             self.port,
             device,
@@ -86,7 +89,8 @@ impl Saved {
             self.muted,
             self.latency,
             self.retry_delay,
-            self.auto_reconnect
+            self.auto_reconnect,
+            self.wallpaper_background
         );
         let _ = std::fs::write(path, text);
     }

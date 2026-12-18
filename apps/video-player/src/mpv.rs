@@ -63,6 +63,7 @@ unsafe extern "C" {
     fn mpv_terminate_destroy(ctx: *mut MpvHandle);
     fn mpv_set_option_string(ctx: *mut MpvHandle, name: *const c_char, data: *const c_char) -> c_int;
     fn mpv_set_property(ctx: *mut MpvHandle, name: *const c_char, format: c_int, data: *mut c_void) -> c_int;
+    fn mpv_set_property_string(ctx: *mut MpvHandle, name: *const c_char, data: *const c_char) -> c_int;
     fn mpv_get_property(ctx: *mut MpvHandle, name: *const c_char, format: c_int, data: *mut c_void) -> c_int;
     fn mpv_get_property_string(ctx: *mut MpvHandle, name: *const c_char) -> *mut c_char;
     fn mpv_free(data: *mut c_void);
@@ -105,6 +106,7 @@ pub enum Command {
     CycleSubtitle,
     SetSpeed(f64),
     SetMaxWidth(u32),
+    SetHwdec(bool),
     Quit,
 }
 
@@ -299,6 +301,11 @@ fn worker(commands: Receiver<Command>, frames: SyncSender<Arc<RenderImage>>, sta
                     Ok(Command::CycleSubtitle) => command_string(mpv, "cycle sub"),
                     Ok(Command::SetSpeed(speed)) => set_double(mpv, "speed", speed),
                     Ok(Command::SetMaxWidth(width)) => max_width = width.clamp(320, 1920),
+                    Ok(Command::SetHwdec(enabled)) => {
+                        let value = CString::new(if enabled { "auto" } else { "no" }).unwrap();
+                        let name = CString::new("hwdec").unwrap();
+                        mpv_set_property_string(mpv, name.as_ptr(), value.as_ptr());
+                    }
                     Ok(Command::Quit) => {
                         running = false;
                         break;

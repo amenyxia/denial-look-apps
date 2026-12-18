@@ -2,9 +2,10 @@
 Type=Application
 Name=Video
 Comment=Play local and network video with mpv
-Exec=/usr/lib/video/video-player-gpui
+Exec=/usr/lib/video/video-player-gpui %U
 Icon=io.github.coffeecode3d.Video
 Terminal=false
 Categories=AudioVideo;Video;Player;Network;
+MimeType=video/*;audio/*;
 Keywords=video;player;mpv;stream;movie;
 StartupNotify=true
