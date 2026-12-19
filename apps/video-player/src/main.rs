@@ -7,21 +7,20 @@ mod mpv;
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use denial_look::mobile::{GROUP_HEIGHT, ISLAND_GAP, TOUCH};
 use denial_look::{INSET, Look};
 use denial_look_gpui::input::TextInput;
 use denial_look_gpui::{
-    Icon, backing, control_fill, glass_group, icon, island, island_run, say, solid,
+    Icon, control_fill, glass_group, icon, island, island_run, say, solid,
 };
 use gpui::{
-    App, AsyncApp, Bounds, Context, Corners, DispatchPhase, Div, Entity, Focusable, Font,
-    FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render,
-    RenderImage, SharedString, Stateful, Task, TitlebarOptions, TouchDragEvent, TouchPhase,
-    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, canvas, div,
-    point, prelude::*, px, relative, size,
+    App, AsyncApp, Bounds, Context, DispatchPhase, Div, Entity, Focusable, Font, FontWeight,
+    Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, SharedString,
+    Stateful, Task, TitlebarOptions, TouchDragEvent, TouchPhase, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px,
+    size,
 };
 use gpui_platform::application;
 
@@ -87,6 +86,7 @@ pub struct VideoApp {
     seek_feedback: Option<(f64, Instant)>,
     last_tap: Option<Instant>,
     controls_fade: Fade,
+    controls_deadline: Option<Instant>,
 
     gpu: Option<egl::GpuSurface>,
     subsurface: Option<gpui::WaylandSubsurface>,
@@ -165,6 +165,7 @@ impl VideoApp {
             seek_feedback: None,
             last_tap: None,
             controls_fade: Fade::settled(1.0),
+            controls_deadline: None,
             gpu,
             subsurface: subsurface_handle,
             _ticker: cx.spawn(async move |this, cx| Self::tick_forever(this, cx).await),
@@ -242,6 +243,17 @@ impl VideoApp {
                 changed = true;
             }
         }
+
+        // Hide the chrome a few seconds after the last interaction, like any
+        // other player, but keep it up while paused, scrubbing or in a panel.
+        if self.controls && !self.show_open && !self.show_prefs {
+            if self.state.paused || self.scrubbing.is_some() {
+                self.controls_deadline = Some(Instant::now() + Duration::from_secs(4));
+            } else if self.controls_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                self.conceal_controls();
+                changed = true;
+            }
+        }
         if changed {
             cx.notify();
         }
@@ -257,6 +269,20 @@ impl VideoApp {
         self.show_open = false;
         self.controls = true;
         cx.notify();
+    }
+
+    fn reveal_controls(&mut self) {
+        let from = self.controls_fade.value();
+        self.controls = true;
+        self.controls_fade = Fade::to_value(from, 1.0);
+        self.controls_deadline = Some(Instant::now() + Duration::from_secs(4));
+    }
+
+    fn conceal_controls(&mut self) {
+        let from = self.controls_fade.value();
+        self.controls = false;
+        self.controls_fade = Fade::to_value(from, 0.0);
+        self.controls_deadline = None;
     }
 
     fn tap_video(&mut self, window: &mut Window, position: Point<Pixels>) {
@@ -284,13 +310,11 @@ impl VideoApp {
                 window.toggle_fullscreen();
             }
             // A seek or fullscreen change keeps the controls up.
-            let from = self.controls_fade.value();
-            self.controls = true;
-            self.controls_fade = Fade::to_value(from, 1.0);
+            self.reveal_controls();
+        } else if self.controls {
+            self.conceal_controls();
         } else {
-            let from = self.controls_fade.value();
-            self.controls = !self.controls;
-            self.controls_fade = Fade::to_value(from, if self.controls { 1.0 } else { 0.0 });
+            self.reveal_controls();
         }
     }
 

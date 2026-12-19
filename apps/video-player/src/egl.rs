@@ -208,30 +208,6 @@ impl GpuSurface {
         }
     }
 
-    /// Fills the surface with a colour, as a first test that the whole
-    /// subsurface/EGL path is alive.
-    pub fn clear(&self, red: f32, green: f32, blue: f32) {
-        type ClearColor = unsafe extern "C" fn(f32, f32, f32, f32);
-        type Clear = unsafe extern "C" fn(u32);
-        type Viewport = unsafe extern "C" fn(i32, i32, i32, i32);
-
-        unsafe {
-            let name = c"glClearColor";
-            let clear_color: Option<ClearColor> = std::mem::transmute(proc_address(name.as_ptr()));
-            let name = c"glClear";
-            let clear: Option<Clear> = std::mem::transmute(proc_address(name.as_ptr()));
-            let name = c"glViewport";
-            let viewport: Option<Viewport> = std::mem::transmute(proc_address(name.as_ptr()));
-
-            if let Some(viewport) = viewport {
-                viewport(0, 0, self.width, self.height);
-            }
-            if let (Some(clear_color), Some(clear)) = (clear_color, clear) {
-                clear_color(red, green, blue, 1.0);
-                clear(0x4000); // GL_COLOR_BUFFER_BIT
-            }
-        }
-    }
 }
 
 impl Drop for GpuSurface {
