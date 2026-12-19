@@ -430,6 +430,7 @@ impl VideoApp {
 
         div()
             .id("seek-bar")
+            .relative()
             .h(px(48.))
             .w_full()
             .flex()

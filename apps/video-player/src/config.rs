@@ -13,7 +13,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            render_width: 1024,
+            render_width: 720,
             seek_step: 10.0,
             hwdec: true,
             system_background: false,
@@ -40,7 +40,7 @@ impl Settings {
             };
             let value = value.trim();
             match key.trim() {
-                "render_width" => settings.render_width = value.parse().unwrap_or(1024),
+                "render_width" => settings.render_width = value.parse().unwrap_or(720),
                 "seek_step" => settings.seek_step = value.parse().unwrap_or(10.0),
                 "hwdec" => settings.hwdec = value != "false",
                 "system_background" => settings.system_background = value == "true",
