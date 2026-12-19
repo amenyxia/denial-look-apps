@@ -1,0 +1,251 @@
+diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui/src/platform.rs gpui-ashare/crates/gpui/src/platform.rs
+--- gpui/crates/gpui/src/platform.rs	2026-12-18 07:41:47.499759148 -0800
++++ gpui-ashare/crates/gpui/src/platform.rs	2026-12-18 17:51:27.737777357 -0800
+@@ -1287,7 +1287,45 @@
+ }
+ 
+ #[expect(missing_docs)]
++/// Raw Wayland objects of a window, for apps that need to create a
++/// subsurface of it (for example to give a GPU video output to mpv).
++///
++/// The pointers are the underlying `wl_display`, `wl_surface`,
++/// `wl_compositor` and `wl_subcompositor` objects. They are valid while the
++/// window is, and must only be used on the thread running its event loop.
++#[derive(Clone, Copy, Debug)]
++pub struct WaylandHandles {
++    pub display: *mut std::ffi::c_void,
++    pub surface: *mut std::ffi::c_void,
++    pub compositor: *mut std::ffi::c_void,
++    pub subcompositor: *mut std::ffi::c_void,
++}
++
++/// A Wayland subsurface a GPUI window created for an app's own content,
++/// such as a GPU video output. The app renders into [`Self::surface`] with
++/// its own API (for example EGL) while GPUI keeps drawing above it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct WaylandSubsurface {
++    /// The child `wl_surface`.
++    pub surface: *mut std::ffi::c_void,
++}
++
+ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
++    /// The raw Wayland objects, on a Wayland window.
++    fn wayland_handles(&self) -> Option<WaylandHandles> {
++        None
++    }
++
++    /// Creates a subsurface of this window's surface.
++    fn create_subsurface(&self) -> Option<WaylandSubsurface> {
++        None
++    }
++
++    /// Moves a subsurface, in window (logical) coordinates.
++    fn move_subsurface(&self, _subsurface: WaylandSubsurface, _position: Point<Pixels>) {}
++
++    /// Destroys a subsurface created by [`Self::create_subsurface`].
++    fn destroy_subsurface(&self, _subsurface: WaylandSubsurface) {}
+     fn bounds(&self) -> Bounds<Pixels>;
+     fn is_maximized(&self) -> bool;
+     fn window_bounds(&self) -> WindowBounds;
+diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui/src/window.rs gpui-ashare/crates/gpui/src/window.rs
+--- gpui/crates/gpui/src/window.rs	2026-12-18 07:41:47.504759100 -0800
++++ gpui-ashare/crates/gpui/src/window.rs	2026-12-18 17:51:27.756776849 -0800
+@@ -4024,6 +4024,27 @@
+     /// The scale factor of the display associated with the window. For example, it could
+     /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
+     /// be rendered as two pixels on screen.
++    /// The raw Wayland objects of this window, when it is a Wayland window.
++    pub fn wayland_handles(&self) -> Option<crate::WaylandHandles> {
++        self.platform_window.wayland_handles()
++    }
++
++    /// Creates a subsurface of this window, for the app's own content (such
++    /// as a GPU video output).
++    pub fn create_subsurface(&self) -> Option<crate::WaylandSubsurface> {
++        self.platform_window.create_subsurface()
++    }
++
++    /// Moves a subsurface, in window (logical) coordinates.
++    pub fn move_subsurface(&self, subsurface: crate::WaylandSubsurface, position: Point<Pixels>) {
++        self.platform_window.move_subsurface(subsurface, position)
++    }
++
++    /// Destroys a subsurface created by [`Self::create_subsurface`].
++    pub fn destroy_subsurface(&self, subsurface: crate::WaylandSubsurface) {
++        self.platform_window.destroy_subsurface(subsurface)
++    }
++
+     pub fn scale_factor(&self) -> f32 {
+         self.scale_factor
+     }
+diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/src/linux/wayland/client.rs gpui-ashare/crates/gpui_platform_linux/src/linux/wayland/client.rs
+--- gpui/crates/gpui_platform_linux/src/linux/wayland/client.rs	2026-12-18 07:41:47.512117549 -0800
++++ gpui-ashare/crates/gpui_platform_linux/src/linux/wayland/client.rs	2026-12-18 18:02:45.591866884 -0800
+@@ -38,7 +38,7 @@
+     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
+     protocol::{
+         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+-        wl_shm_pool, wl_surface, wl_touch,
++        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface, wl_touch,
+     },
+ };
+ use wayland_protocols::ext::background_effect::v1::client::{
+@@ -270,6 +270,7 @@
+     pub qh: QueueHandle<WaylandClientStatePtr>,
+     pub activation: Option<xdg_activation_v1::XdgActivationV1>,
+     pub compositor: wl_compositor::WlCompositor,
++    pub subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+     pub cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+     pub data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+     pub primary_selection_manager:
+@@ -331,6 +332,7 @@
+             wm_base: globals
+                 .bind(&qh, 1..=6, ())
+                 .context("Wayland compositor does not provide xdg_wm_base")?,
++            subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
+             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
+             fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
+             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
+@@ -1746,6 +1748,8 @@
+ delegate_noop!(WaylandClientStatePtr: ignore xdg_system_bell_v1::XdgSystemBellV1);
+ delegate_noop!(WaylandClientStatePtr: ignore DenialInsetsManagerV1);
+ delegate_noop!(WaylandClientStatePtr: ignore wl_compositor::WlCompositor);
++delegate_noop!(WaylandClientStatePtr: ignore wl_subcompositor::WlSubcompositor);
++delegate_noop!(WaylandClientStatePtr: ignore wl_subsurface::WlSubsurface);
+ delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
+ delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
+ delegate_noop!(WaylandClientStatePtr: ignore wl_data_device_manager::WlDataDeviceManager);
+diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/src/linux/wayland/window.rs gpui-ashare/crates/gpui_platform_linux/src/linux/wayland/window.rs
+--- gpui/crates/gpui_platform_linux/src/linux/wayland/window.rs	2026-12-18 07:41:47.512811106 -0800
++++ gpui-ashare/crates/gpui_platform_linux/src/linux/wayland/window.rs	2026-12-18 18:19:24.108626899 -0800
+@@ -17,7 +17,7 @@
+ use wayland_client::WEnum;
+ use wayland_client::{
+     Proxy,
+-    protocol::{wl_callback, wl_output, wl_seat, wl_surface},
++    protocol::{wl_callback, wl_output, wl_seat, wl_subsurface, wl_surface},
+ };
+ use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1;
+ use wayland_protocols::wp::viewporter::client::wp_viewport;
+@@ -48,7 +48,7 @@
+     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+     PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration, Tiling,
+     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls,
+-    WindowDecorations, WindowKind, WindowParams, WindowVisibility,
++    WaylandHandles, WaylandSubsurface, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+     layer_shell::{Anchor, LayerShellNotSupportedError},
+     popup::PopupOptions,
+     px, size,
+@@ -114,12 +114,20 @@
+     tiling: Tiling,
+ }
+ 
++pub(crate) struct SubsurfaceEntry {
++    handle: gpui::WaylandSubsurface,
++    surface: wl_surface::WlSurface,
++    subsurface: wl_subsurface::WlSubsurface,
++}
++
+ pub struct WaylandWindowState {
+     surface_state: WaylandSurfaceState,
+     parent: Option<WaylandWindowStatePtr>,
+     /// Child surfaces mapped to whether they block this window's input (dialogs
+     /// block, popups don't). Children are closed before this window closes.
+     children: FxHashMap<ObjectId, bool>,
++    /// Subsurfaces apps created for their own content, such as GPU video.
++    subsurfaces: Vec<SubsurfaceEntry>,
+     pub surface: wl_surface::WlSurface,
+     app_id: Option<String>,
+     appearance: WindowAppearance,
+@@ -656,6 +664,7 @@
+             surface_state,
+             parent,
+             children: FxHashMap::default(),
++            subsurfaces: Vec::new(),
+             surface,
+             app_id: options.app_id,
+             kde_blur: None,
+@@ -1865,6 +1874,83 @@
+ }
+ 
+ impl PlatformWindow for WaylandWindow {
++    fn wayland_handles(&self) -> Option<WaylandHandles> {
++        let state = self.borrow();
++        let surface = &state.surface;
++        let display = surface.backend().upgrade()?.display_ptr().cast::<c_void>();
++        Some(WaylandHandles {
++            display,
++            surface: surface.id().as_ptr().cast::<c_void>(),
++            compositor: state.globals.compositor.id().as_ptr().cast::<c_void>(),
++            subcompositor: state
++                .globals
++                .subcompositor
++                .as_ref()?
++                .id()
++                .as_ptr()
++                .cast::<c_void>(),
++        })
++    }
++
++    fn create_subsurface(&self) -> Option<WaylandSubsurface> {
++        let mut state = self.borrow_mut();
++        let (compositor, subcompositor, qh, parent, scale) = {
++            let globals = &state.globals;
++            (
++                globals.compositor.clone(),
++                globals.subcompositor.clone()?,
++                globals.qh.clone(),
++                state.surface.clone(),
++                state.scale.round().max(1.0) as i32,
++            )
++        };
++        let surface = compositor.create_surface(&qh, ());
++        // The app renders at this scale, so the subsurface covers the same
++        // logical area as the window.
++        surface.set_buffer_scale(scale);
++        let subsurface = subcompositor.get_subsurface(&surface, &parent, &qh, ());
++        // The app draws into it on its own schedule, and GPUI's own UI stays
++        // on top of it.
++        subsurface.set_desync();
++        subsurface.place_below(&parent);
++        let handle = WaylandSubsurface {
++            surface: surface.id().as_ptr().cast::<c_void>(),
++        };
++        state.subsurfaces.push(SubsurfaceEntry {
++            handle,
++            surface,
++            subsurface,
++        });
++        Some(handle)
++    }
++
++    fn move_subsurface(&self, subsurface: WaylandSubsurface, position: Point<Pixels>) {
++        let state = self.borrow();
++        if let Some(entry) = state
++            .subsurfaces
++            .iter()
++            .find(|entry| entry.handle == subsurface)
++        {
++            entry.subsurface.set_position(
++                f32::from(position.x) as i32,
++                f32::from(position.y) as i32,
++            );
++        }
++    }
++
++    fn destroy_subsurface(&self, subsurface: WaylandSubsurface) {
++        let mut state = self.borrow_mut();
++        if let Some(index) = state
++            .subsurfaces
++            .iter()
++            .position(|entry| entry.handle == subsurface)
++        {
++            let entry = state.subsurfaces.remove(index);
++            entry.subsurface.destroy();
++            entry.surface.destroy();
++        }
++    }
++
+     fn bounds(&self) -> Bounds<Pixels> {
+         self.borrow().bounds
+     }

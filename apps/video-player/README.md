@@ -1,29 +1,26 @@
 # Video
 
 A video player for Denial phones: **libmpv** does the decoding and audio,
-**GPUI** draws the window, the video surface and all the touch controls.
+**GPUI** draws the window and all the touch controls.
+
+The video itself is rendered by mpv through OpenGL into a Wayland subsurface
+that GPUI creates beneath its own UI. The frame never passes through the CPU,
+so playback is hardware-accelerated end to end (Mali GPU via Mesa), while the
+GPUI controls are drawn on top of it.
 
 - Plays local files and network URLs (HTTP, RTSP, ... whatever mpv handles)
 - Touch controls: tap the video to show/hide them, drag the progress bar to
   scrub, ±10 s, play/pause, mute
-- Double tap the video to toggle fullscreen
+- Double tap the sides of the video to seek (5/10/15/30 s, configurable),
+  double tap the middle for fullscreen
 - Speed presets, audio/subtitle track cycling
-- Adjustable render width if playback stutters
-- Shows the active hardware decoder (`hwdec-current`)
+- Hardware decode toggle, showing the decoder mpv picked
 
-## Hardware acceleration
+## Requirements
 
-mpv is configured with `hwdec=auto`, so hardware decoding is used when the
-device and codec offer it (V4L2/VA-API on ARM). The decoded frame is converted
-to RGB and handed to GPUI as a texture, and the GPU scales and composites it to
-the screen. GPUI on Linux only accepts CPU image buffers, so the conversion
-step itself is not GPU-accelerated - lower the render width in the preferences
-if a high-resolution video stutters.
-
-## Dependencies
-
-- `mpv` (libmpv) at runtime
+- `mpv` (libmpv)
 - `alsa-lib` (mpv's audio output goes through PipeWire/PulseAudio when present)
+- A GPUI checkout with `patches/gpui-subsurface.patch` from this repository
 
 ## Build
 

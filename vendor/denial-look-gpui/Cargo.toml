@@ -1,0 +1,12 @@
+[package]
+name = "denial-look-gpui"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+denial-look = { path = "../denial-look" }
+unicode-segmentation = "1"
+# The apps' GPUI fork, denialwm/gpui; see apps/messages/Cargo.toml for details.
+gpui = { path = "../../../gpui-ashare/crates/gpui" }

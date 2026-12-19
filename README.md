@@ -14,21 +14,31 @@ the same icons, motion and typography.
 
 ## Building
 
-The toolkit is not on crates.io, so it comes from sibling checkouts:
+The toolkit is not on crates.io, so GPUI comes from a sibling checkout with
+our small subsurface patch applied:
 
 ```sh
 git clone https://github.com/coffeecode3d/denial-look-apps
-git clone https://github.com/denialwm/gpui
-git clone https://github.com/denialwm/denial-apps
-cd denial-look-apps
+git clone https://github.com/denialwm/gpui gpui-ashare
+cd gpui-ashare
+git apply ../denial-look-apps/patches/gpui-subsurface.patch
+cd ..
 
 cargo build --release -p audio-share-gpui
 cargo build --release -p clockwork
+cargo build --release -p video-player-gpui
 ```
 
-Rust 1.100 or newer, a Wayland session, and `alsa-lib` (Audio Share links
-libasound). The workspace `Cargo.toml` assumes the three checkouts are
-siblings; adjust the paths if yours are elsewhere.
+`vendor/` carries the `denial-look` and `denial-look-gpui` libraries from
+[denial-apps](https://github.com/denialwm/denial-apps), pointed at the same
+GPUI checkout. The patch only *adds* API (it exposes the window's Wayland
+surface and lets an app create a subsurface), so a patched GPUI still works
+for every other GPUI app.
+
+Rust 1.100 or newer, a Wayland session, `alsa-lib` (Audio Share links
+libasound) and `mpv` (Video links libmpv) are required. The workspace
+`Cargo.toml` assumes the `gpui-ashare` checkout is a sibling of this repo;
+adjust the path if yours is elsewhere.
 
 ## Releases
 

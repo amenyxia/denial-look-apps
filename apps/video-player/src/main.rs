@@ -2,6 +2,7 @@
 //! window, the video surface and all the touch controls.
 
 mod config;
+mod egl;
 mod mpv;
 
 use std::cell::Cell;
@@ -68,7 +69,6 @@ pub struct VideoApp {
     status_top: f32,
 
     mpv: Mpv,
-    frame: Option<Arc<RenderImage>>,
     state: PlaybackState,
 
     url: Entity<TextInput>,
@@ -84,6 +84,9 @@ pub struct VideoApp {
     seek_feedback: Option<(f64, Instant)>,
     last_tap: Option<Instant>,
     controls_fade: Fade,
+
+    gpu: Option<egl::GpuSurface>,
+    _subsurface: Option<gpui::WaylandSubsurface>,
 
     _ticker: Task<()>,
     _subscriptions: Vec<gpui::Subscription>,
@@ -104,15 +107,38 @@ impl VideoApp {
 
         let url = cx.new(|cx| TextInput::new(say("https://… or /path/to/video.mp4"), &look, 1, cx));
         let settings = Settings::load();
-        let (render_width, hwdec) = (settings.render_width, settings.hwdec);
+        let hwdec = settings.hwdec;
+
+        let mut mpv = Mpv::new();
+        let mut gpu = None;
+        let mut subsurface_handle = None;
+        if let Some(handles) = window.wayland_handles() {
+            if let Some(subsurface) = window.create_subsurface() {
+                let window_size = window.bounds().size;
+                let scale = window.scale_factor().round().max(1.0);
+                let width = (f32::from(window_size.width) * scale) as i32;
+                let height = (f32::from(window_size.height) * scale) as i32;
+                match egl::GpuSurface::new(handles.display, subsurface.surface, width, height) {
+                    Ok(surface) => {
+                        mpv.attach_gl();
+                        gpu = Some(surface);
+                        subsurface_handle = Some(subsurface);
+                    }
+                    Err(error) => eprintln!("egl: {error}"),
+                }
+            } else {
+                eprintln!("no subsurface support");
+            }
+        } else {
+            eprintln!("no wayland handles");
+        }
 
         let mut view = Self {
             look,
             font,
             focus_handle: cx.focus_handle(),
             status_top,
-            mpv: Mpv::new(),
-            frame: None,
+            mpv,
             state: PlaybackState {
                 volume: 100.0,
                 speed: 1.0,
@@ -131,13 +157,19 @@ impl VideoApp {
             seek_feedback: None,
             last_tap: None,
             controls_fade: Fade::settled(1.0),
+            gpu,
+            _subsurface: subsurface_handle,
             _ticker: cx.spawn(async move |this, cx| Self::tick_forever(this, cx).await),
             _subscriptions: insets.into_iter().collect(),
         };
 
+        match window.wayland_handles() {
+            Some(handles) => eprintln!("wayland handles: {handles:?}"),
+            None => eprintln!("no wayland handles"),
+        }
+
         let focus = view.url.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
-        view.mpv.send(Command::SetMaxWidth(render_width));
         view.mpv.send(Command::SetHwdec(hwdec));
         if let Some(url) = initial {
             view.url.update(cx, |input, cx| input.set_text(url, cx));
@@ -173,14 +205,19 @@ impl VideoApp {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
-        let mut changed = false;
-        if let Some(frame) = self.mpv.poll_frame() {
-            self.frame = Some(frame);
-            changed = true;
+        if let Some(gpu) = &self.gpu {
+            gpu.make_current();
+            let (width, height) = gpu.size();
+            if self.mpv.render(width, height) {
+                gpu.swap();
+                self.mpv.report_swap();
+            }
         }
-        let state = self.mpv.state();
-        if state != self.state {
-            self.state = state;
+
+        let mut changed = false;
+        self.mpv.update();
+        if self.mpv.state != self.state {
+            self.state = self.mpv.state.clone();
             changed = true;
         }
         if let Some((_, at)) = self.seek_feedback {
@@ -366,7 +403,6 @@ impl VideoApp {
     // ---------------------------------------------------------- video
 
     fn video_surface(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let frame = self.frame.clone();
         let video_bounds = self.video_bounds.clone();
         div()
             .id("video-surface")
@@ -380,37 +416,8 @@ impl VideoApp {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, _, window, _| {
+                    move |bounds, _, _, _| {
                         video_bounds.set(bounds);
-                        let Some(image) = &frame else {
-                            return;
-                        };
-                        let dimensions = image.size(0);
-                        let (image_w, image_h) = (dimensions.width.0 as f32, dimensions.height.0 as f32);
-                        if image_w <= 0.0 || image_h <= 0.0 {
-                            return;
-                        }
-                        let (box_w, box_h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                        if box_w <= 0.0 || box_h <= 0.0 {
-                            return;
-                        }
-                        let scale = (box_w / image_w).min(box_h / image_h);
-                        let (width, height) = (image_w * scale, image_h * scale);
-                        let destination = Bounds {
-                            origin: point(
-                                px(f32::from(bounds.origin.x) + (box_w - width) / 2.0),
-                                px(f32::from(bounds.origin.y) + (box_h - height) / 2.0),
-                            ),
-                            size: size(px(width), px(height)),
-                        };
-                        let _ = window.paint_image(
-                            destination,
-                            destination,
-                            Corners::default(),
-                            image.clone(),
-                            0,
-                            false,
-                        );
                     },
                 )
                 .size_full(),
@@ -836,36 +843,13 @@ impl VideoApp {
                     .flex_col()
                     .gap(px(10.))
                     .child(self.label("Video"))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(self.secondary("Render Width", 14.))
-                            .child(div().flex_1())
-                            .child(self.text_button("render-down", "−", cx, |this, _| {
-                                this.settings.render_width = (this.settings.render_width - 64).clamp(320, 1920);
-                                this.mpv.send(Command::SetMaxWidth(this.settings.render_width));
-                                this.settings.save();
-                            }))
-                            .child(say(format!("{} px", self.settings.render_width)))
-                            .child(self.text_button("render-up", "+", cx, |this, _| {
-                                this.settings.render_width = (this.settings.render_width + 64).clamp(320, 1920);
-                                this.mpv.send(Command::SetMaxWidth(this.settings.render_width));
-                                this.settings.save();
-                            })),
-                    )
                     .child(self.toggle_row("Hardware Decode", "hwdec-toggle", self.settings.hwdec, cx, |this, cx| {
                         this.settings.hwdec = !this.settings.hwdec;
                         this.settings.save();
                         this.mpv.send(Command::SetHwdec(this.settings.hwdec));
                         cx.notify();
                     }))
-                    .child(self.secondary(format!("Current decoder: {hwdec}"), 13.))
-                    .child(self.secondary(
-                        "Lower the render width if playback stutters. Video is scaled up by the GPU.",
-                        12.,
-                    )),
+                    .child(self.secondary(format!("Current decoder: {hwdec}"), 13.)),
             )
             .child(
                 island(&self.look)
@@ -917,11 +901,7 @@ impl Render for VideoApp {
             .relative()
             .key_context("VideoApp")
             .track_focus(&self.focus_handle)
-            .bg(if self.settings.system_background {
-                backing(&self.look)
-            } else {
-                solid(0x000000)
-            })
+
             .font(self.font.clone())
             .text_color(solid(self.look.palette.foreground))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {

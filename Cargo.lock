@@ -5089,6 +5089,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "libc",
 ]
 
 [[package]]
