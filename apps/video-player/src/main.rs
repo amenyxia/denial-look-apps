@@ -13,7 +13,7 @@ use denial_look::mobile::{GROUP_HEIGHT, ISLAND_GAP, TOUCH};
 use denial_look::{INSET, Look};
 use denial_look_gpui::input::TextInput;
 use denial_look_gpui::{
-    Icon, backing, color, control_fill, glass_group, icon, island, island_run, say, solid,
+    Icon, backing, control_fill, glass_group, icon, island, island_run, say, solid,
 };
 use gpui::{
     App, AsyncApp, Bounds, Context, DispatchPhase, Div, Entity, Focusable, Font, FontWeight,
@@ -83,6 +83,7 @@ pub struct VideoApp {
     surface_size: Rc<Cell<(i32, i32)>>,
     window_size: Rc<Cell<(f32, f32)>>,
     surface_scale: Rc<Cell<f32>>,
+    video_rect: Rc<Cell<(f32, f32, f32, f32)>>,
     seek_feedback: Option<(f64, Instant)>,
     last_tap: Option<Instant>,
     controls_fade: Fade,
@@ -162,6 +163,7 @@ impl VideoApp {
             surface_size: Rc::new(Cell::new((surface_width, surface_height))),
             window_size: Rc::new(Cell::new((0.0, 0.0))),
             surface_scale: Rc::new(Cell::new(1.0)),
+            video_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
             seek_feedback: None,
             last_tap: None,
             controls_fade: Fade::settled(1.0),
@@ -214,12 +216,13 @@ impl VideoApp {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
+        self.mpv.update();
         if let Some(gpu) = &mut self.gpu {
-            let (logical_width, logical_height) = self.window_size.get();
+            let (_, _, logical_width, logical_height) = self.video_rect.get();
             let scale = self.surface_scale.get().round().max(1.0);
             let (width, height) = (
-                (logical_width * scale) as i32,
-                (logical_height * scale) as i32,
+                (logical_width * scale).max(1.0) as i32,
+                (logical_height * scale).max(1.0) as i32,
             );
             self.surface_size.set((width, height));
             let previous = gpu.size();
@@ -234,7 +237,6 @@ impl VideoApp {
         }
 
         let mut changed = false;
-        self.mpv.update();
         if self.mpv.state != self.state {
             self.state = self.mpv.state.clone();
             changed = true;
@@ -1012,12 +1014,34 @@ impl VideoApp {
 
 impl Render for VideoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some((size, scale)) = window.wayland_surface_metrics() {
-            self.window_size
-                .set((f32::from(size.width), f32::from(size.height)));
+        if let Some((surface_extent, scale)) = window.wayland_surface_metrics() {
+            let (window_width, window_height) =
+                (f32::from(surface_extent.width), f32::from(surface_extent.height));
+            self.window_size.set((window_width, window_height));
             self.surface_scale.set(scale);
+
+            // In Fit mode the video gets only its own rectangle; everything
+            // around it stays the UI's (wallpaper, tint, controls). Fill and
+            // Stretch want the whole window.
+            let (video_width, video_height) =
+                (self.state.width as f32, self.state.height as f32);
+            let fit = self.settings.scale_mode == "fit" && self.settings.system_background;
+            let rect = if fit {
+                fit_rect(window_width, window_height, video_width, video_height)
+            } else {
+                (0.0, 0.0, window_width, window_height)
+            };
+            self.video_rect.set(rect);
+
             if let Some(subsurface) = self.subsurface {
-                window.set_subsurface_size(subsurface, size);
+                if self.state.width > 0 || !self.state.idle {
+                    window.move_subsurface(subsurface, point(px(rect.0), px(rect.1)));
+                    window.set_subsurface_size(subsurface, size(px(rect.2), px(rect.3)));
+                } else {
+                    // Nothing loaded yet: keep the empty black surface out of
+                    // the way so the shell's wallpaper shows through.
+                    window.move_subsurface(subsurface, point(px(-100000.), px(-100000.)));
+                }
             }
         }
 
@@ -1026,6 +1050,9 @@ impl Render for VideoApp {
             .relative()
             .key_context("VideoApp")
             .track_focus(&self.focus_handle)
+            // While a video is loaded the window stays transparent: the
+            // tinted backing would sit over the video plane. The idle screen
+            // uses the same backing as the other apps.
             .bg(if self.loaded {
                 solid(0x000000).opacity(0.0)
             } else if self.settings.system_background {
@@ -1053,19 +1080,6 @@ impl Render for VideoApp {
                 cx.notify();
             }))
             .child(self.video_surface(cx))
-            .when(self.loaded, |root| {
-                // A little of the shell's glass tint over the picture, so the
-                // UI sits in the same world as the other apps.
-                root.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .bg(color(self.look.palette.glass, 0.16)),
-                )
-            })
             .when(!self.loaded && self.state.idle, |root| {
                 root.child(
                     div()
@@ -1119,6 +1133,22 @@ impl Render for VideoApp {
                 )
             })
     }
+}
+
+/// The rectangle a video of `video_width` x `video_height` takes when fitted
+/// inside a window, centered.
+fn fit_rect(window_width: f32, window_height: f32, video_width: f32, video_height: f32) -> (f32, f32, f32, f32) {
+    if video_width <= 0.0 || video_height <= 0.0 || window_width <= 0.0 || window_height <= 0.0 {
+        return (0.0, 0.0, window_width.max(0.0), window_height.max(0.0));
+    }
+    let video_aspect = video_width / video_height;
+    let window_aspect = window_width / window_height;
+    let (width, height) = if video_aspect > window_aspect {
+        (window_width, window_width / video_aspect)
+    } else {
+        (window_height * video_aspect, window_height)
+    };
+    ((window_width - width) / 2.0, (window_height - height) / 2.0, width, height)
 }
 
 fn rounded_rect(builder: &mut gpui::PathBuilder, x: f32, y: f32, width: f32, height: f32, radius: f32) {
