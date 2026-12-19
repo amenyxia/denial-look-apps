@@ -16,10 +16,11 @@ use denial_look_gpui::{
     Icon, backing, control_fill, glass_group, icon, island, island_run, say, solid,
 };
 use gpui::{
-    App, AsyncApp, Bounds, Context, Corners, Div, Entity, Focusable, Font, FontWeight, Hsla,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, RenderImage, SharedString,
-    Stateful, Task, TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, canvas, div, point, prelude::*, px, relative, size,
+    App, AsyncApp, Bounds, Context, Corners, DispatchPhase, Div, Entity, Focusable, Font,
+    FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render,
+    RenderImage, SharedString, Stateful, Task, TitlebarOptions, TouchDragEvent, TouchPhase,
+    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, canvas, div,
+    point, prelude::*, px, relative, size,
 };
 use gpui_platform::application;
 
@@ -425,6 +426,7 @@ impl VideoApp {
         let seek_bounds = self.seek_bounds.clone();
 
         let scrubbing = self.scrubbing.is_some();
+        let handle = cx.entity().downgrade();
 
         div()
             .id("seek-bar")
@@ -466,8 +468,52 @@ impl VideoApp {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bar_bounds, _, _, _| {
+                    move |bar_bounds, _, window, _| {
                         seek_bounds.set(bar_bounds);
+                        let handle = handle.clone();
+                        window.on_mouse_event(
+                            move |event: &TouchDragEvent, phase, window, cx| {
+                                if phase != DispatchPhase::Bubble {
+                                    return;
+                                }
+                                let width = f32::from(bar_bounds.size.width);
+                                let from_left =
+                                    f32::from(event.start_position.x) - f32::from(bar_bounds.origin.x);
+                                let started_on_bar = width > 0.0 && from_left >= 0.0 && from_left <= width;
+
+                                match event.phase {
+                                    TouchPhase::Started => {
+                                        if !started_on_bar {
+                                            return;
+                                        }
+                                        // Claim it: this drag is a scrub, not a scroll.
+                                        window.prevent_default();
+                                        let fraction = (from_left / width).clamp(0.0, 1.0);
+                                        let _ = handle.update(cx, |this, cx| {
+                                            this.scrubbing = Some(
+                                                f64::from(fraction) * this.state.duration.max(0.0),
+                                            );
+                                            cx.notify();
+                                        });
+                                    }
+                                    TouchPhase::Moved => {
+                                        let _ = handle.update(cx, |this, cx| {
+                                            if this.scrubbing.is_some() {
+                                                this.update_scrub(event.position, cx);
+                                            }
+                                        });
+                                    }
+                                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                                        let _ = handle.update(cx, |this, cx| {
+                                            if let Some(position) = this.scrubbing.take() {
+                                                this.mpv.send(Command::Seek(position));
+                                            }
+                                            cx.notify();
+                                        });
+                                    }
+                                }
+                            },
+                        );
                     },
                 )
                 .absolute()
