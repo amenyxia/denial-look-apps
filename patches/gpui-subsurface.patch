@@ -1,7 +1,7 @@
 diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui/src/platform.rs gpui-ashare/crates/gpui/src/platform.rs
 --- gpui/crates/gpui/src/platform.rs	2026-12-18 07:41:47.499759148 -0800
-+++ gpui-ashare/crates/gpui/src/platform.rs	2026-12-19 05:49:58.470684204 -0800
-@@ -1287,7 +1287,49 @@
++++ gpui-ashare/crates/gpui/src/platform.rs	2026-12-19 06:37:48.643391712 -0800
+@@ -1287,7 +1287,55 @@
  }
  
  #[expect(missing_docs)]
@@ -34,6 +34,12 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui/src/platform.rs g
 +        None
 +    }
 +
++    /// The Wayland surface's logical size and buffer scale. This is the
++    /// compositor's coordinate space, before GPUI's own UI zoom.
++    fn wayland_surface_metrics(&self) -> Option<(Size<Pixels>, f32)> {
++        None
++    }
++
 +    /// Creates a subsurface of this window's surface.
 +    fn create_subsurface(&self) -> Option<WaylandSubsurface> {
 +        None
@@ -53,14 +59,20 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui/src/platform.rs g
      fn window_bounds(&self) -> WindowBounds;
 diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui/src/window.rs gpui-ashare/crates/gpui/src/window.rs
 --- gpui/crates/gpui/src/window.rs	2026-12-18 07:41:47.504759100 -0800
-+++ gpui-ashare/crates/gpui/src/window.rs	2026-12-19 05:49:58.472643962 -0800
-@@ -4024,6 +4024,33 @@
++++ gpui-ashare/crates/gpui/src/window.rs	2026-12-19 06:37:48.649307843 -0800
+@@ -4024,6 +4024,39 @@
      /// The scale factor of the display associated with the window. For example, it could
      /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
      /// be rendered as two pixels on screen.
 +    /// The raw Wayland objects of this window, when it is a Wayland window.
 +    pub fn wayland_handles(&self) -> Option<crate::WaylandHandles> {
 +        self.platform_window.wayland_handles()
++    }
++
++    /// The Wayland surface's logical size and buffer scale, before GPUI's
++    /// UI zoom. Use this to size a subsurface's content.
++    pub fn wayland_surface_metrics(&self) -> Option<(Size<Pixels>, f32)> {
++        self.platform_window.wayland_surface_metrics()
 +    }
 +
 +    /// Creates a subsurface of this window, for the app's own content (such
@@ -127,7 +139,7 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/sr
  delegate_noop!(WaylandClientStatePtr: ignore wl_data_device_manager::WlDataDeviceManager);
 diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/src/linux/wayland/window.rs gpui-ashare/crates/gpui_platform_linux/src/linux/wayland/window.rs
 --- gpui/crates/gpui_platform_linux/src/linux/wayland/window.rs	2026-12-18 07:41:47.512811106 -0800
-+++ gpui-ashare/crates/gpui_platform_linux/src/linux/wayland/window.rs	2026-12-19 05:49:58.469993830 -0800
++++ gpui-ashare/crates/gpui_platform_linux/src/linux/wayland/window.rs	2026-12-19 06:37:48.650914132 -0800
 @@ -17,7 +17,7 @@
  use wayland_client::WEnum;
  use wayland_client::{
@@ -176,7 +188,7 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/sr
              surface,
              app_id: options.app_id,
              kde_blur: None,
-@@ -1865,6 +1875,117 @@
+@@ -1865,6 +1875,122 @@
  }
  
  impl PlatformWindow for WaylandWindow {
@@ -196,6 +208,11 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/sr
 +                .as_ptr()
 +                .cast::<c_void>(),
 +        })
++    }
++
++    fn wayland_surface_metrics(&self) -> Option<(Size<Pixels>, f32)> {
++        let state = self.borrow();
++        Some((state.bounds.size, state.scale))
 +    }
 +
 +    fn create_subsurface(&self) -> Option<WaylandSubsurface> {

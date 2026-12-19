@@ -82,6 +82,8 @@ pub struct VideoApp {
     seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     video_bounds: Rc<Cell<Bounds<Pixels>>>,
     surface_size: Rc<Cell<(i32, i32)>>,
+    window_size: Rc<Cell<(f32, f32)>>,
+    surface_scale: Rc<Cell<f32>>,
     seek_feedback: Option<(f64, Instant)>,
     last_tap: Option<Instant>,
     controls_fade: Fade,
@@ -111,8 +113,10 @@ impl VideoApp {
         let hwdec = settings.hwdec;
 
         let mut mpv = Mpv::new();
-        let window_size = window.bounds().size;
-        let scale = window.scale_factor().round().max(1.0);
+        let (window_size, scale) = window
+            .wayland_surface_metrics()
+            .map(|(size, scale)| (size, scale.round().max(1.0)))
+            .unwrap_or((window.bounds().size, window.scale_factor().round().max(1.0)));
         let surface_width = (f32::from(window_size.width) * scale) as i32;
         let surface_height = (f32::from(window_size.height) * scale) as i32;
         let mut gpu = None;
@@ -156,6 +160,8 @@ impl VideoApp {
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
             video_bounds: Rc::new(Cell::new(Bounds::default())),
             surface_size: Rc::new(Cell::new((surface_width, surface_height))),
+            window_size: Rc::new(Cell::new((0.0, 0.0))),
+            surface_scale: Rc::new(Cell::new(1.0)),
             seek_feedback: None,
             last_tap: None,
             controls_fade: Fade::settled(1.0),
@@ -208,7 +214,13 @@ impl VideoApp {
 
     fn tick(&mut self, cx: &mut Context<Self>) {
         if let Some(gpu) = &mut self.gpu {
-            let (width, height) = self.surface_size.get();
+            let (logical_width, logical_height) = self.window_size.get();
+            let scale = self.surface_scale.get().round().max(1.0);
+            let (width, height) = (
+                (logical_width * scale) as i32,
+                (logical_height * scale) as i32,
+            );
+            self.surface_size.set((width, height));
             gpu.resize(width, height);
             gpu.make_current();
             let (width, height) = gpu.size();
@@ -974,14 +986,13 @@ impl VideoApp {
 
 impl Render for VideoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let window_size = window.bounds().size;
-        let scale = window.scale_factor().round().max(1.0);
-        self.surface_size.set((
-            (f32::from(window_size.width) * scale) as i32,
-            (f32::from(window_size.height) * scale) as i32,
-        ));
-        if let Some(subsurface) = self.subsurface {
-            window.set_subsurface_size(subsurface, window_size);
+        if let Some((size, scale)) = window.wayland_surface_metrics() {
+            self.window_size
+                .set((f32::from(size.width), f32::from(size.height)));
+            self.surface_scale.set(scale);
+            if let Some(subsurface) = self.subsurface {
+                window.set_subsurface_size(subsurface, size);
+            }
         }
 
         div()
