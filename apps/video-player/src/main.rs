@@ -81,12 +81,13 @@ pub struct VideoApp {
     scrubbing: Option<f64>,
     seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     video_bounds: Rc<Cell<Bounds<Pixels>>>,
+    surface_size: Rc<Cell<(i32, i32)>>,
     seek_feedback: Option<(f64, Instant)>,
     last_tap: Option<Instant>,
     controls_fade: Fade,
 
     gpu: Option<egl::GpuSurface>,
-    _subsurface: Option<gpui::WaylandSubsurface>,
+    subsurface: Option<gpui::WaylandSubsurface>,
 
     _ticker: Task<()>,
     _subscriptions: Vec<gpui::Subscription>,
@@ -110,15 +111,15 @@ impl VideoApp {
         let hwdec = settings.hwdec;
 
         let mut mpv = Mpv::new();
+        let window_size = window.bounds().size;
+        let scale = window.scale_factor().round().max(1.0);
+        let surface_width = (f32::from(window_size.width) * scale) as i32;
+        let surface_height = (f32::from(window_size.height) * scale) as i32;
         let mut gpu = None;
         let mut subsurface_handle = None;
         if let Some(handles) = window.wayland_handles() {
             if let Some(subsurface) = window.create_subsurface() {
-                let window_size = window.bounds().size;
-                let scale = window.scale_factor().round().max(1.0);
-                let width = (f32::from(window_size.width) * scale) as i32;
-                let height = (f32::from(window_size.height) * scale) as i32;
-                match egl::GpuSurface::new(handles.display, subsurface.surface, width, height) {
+                match egl::GpuSurface::new(handles.display, subsurface.surface, surface_width, surface_height) {
                     Ok(surface) => {
                         mpv.attach_gl();
                         gpu = Some(surface);
@@ -154,19 +155,15 @@ impl VideoApp {
             scrubbing: None,
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
             video_bounds: Rc::new(Cell::new(Bounds::default())),
+            surface_size: Rc::new(Cell::new((surface_width, surface_height))),
             seek_feedback: None,
             last_tap: None,
             controls_fade: Fade::settled(1.0),
             gpu,
-            _subsurface: subsurface_handle,
+            subsurface: subsurface_handle,
             _ticker: cx.spawn(async move |this, cx| Self::tick_forever(this, cx).await),
             _subscriptions: insets.into_iter().collect(),
         };
-
-        match window.wayland_handles() {
-            Some(handles) => eprintln!("wayland handles: {handles:?}"),
-            None => eprintln!("no wayland handles"),
-        }
 
         let focus = view.url.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -205,7 +202,9 @@ impl VideoApp {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
-        if let Some(gpu) = &self.gpu {
+        if let Some(gpu) = &mut self.gpu {
+            let (width, height) = self.surface_size.get();
+            gpu.resize(width, height);
             gpu.make_current();
             let (width, height) = gpu.size();
             if self.mpv.render(width, height) {
@@ -431,9 +430,11 @@ impl VideoApp {
         let position = self.scrubbing.unwrap_or(self.state.time);
         let fraction = (position / duration).clamp(0.0, 1.0) as f32;
         let seek_bounds = self.seek_bounds.clone();
-
         let scrubbing = self.scrubbing.is_some();
         let handle = cx.entity().downgrade();
+        let track_color = control_fill(&self.look);
+        let accent = solid(self.look.accent);
+        let accent_on = solid(self.look.on_accent);
 
         div()
             .id("seek-bar")
@@ -450,85 +451,94 @@ impl VideoApp {
                 }),
             )
             .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(if scrubbing { 12. } else { 6. }))
-                    .rounded_full()
-                    .bg(control_fill(&self.look))
-                    .child(
-                        div()
-                            .h_full()
-                            .rounded_full()
-                            .bg(solid(self.look.accent))
-                            .w(relative(fraction)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(relative(fraction))
-                            .ml(px(if scrubbing { -11. } else { -6. }))
-                            .size(px(if scrubbing { 22. } else { 12. }))
-                            .rounded_full()
-                            .bg(solid(self.look.accent)),
-                    ),
-            )
-            .child(
                 canvas(
                     |_, _, _| {},
-                    move |bar_bounds, _, window, _| {
-                        seek_bounds.set(bar_bounds);
-                        let handle = handle.clone();
-                        window.on_mouse_event(
-                            move |event: &TouchDragEvent, phase, window, cx| {
-                                if phase != DispatchPhase::Bubble {
-                                    return;
-                                }
-                                let width = f32::from(bar_bounds.size.width);
-                                let from_left =
-                                    f32::from(event.start_position.x) - f32::from(bar_bounds.origin.x);
-                                let started_on_bar = width > 0.0 && from_left >= 0.0 && from_left <= width;
+                    move |bounds, _, window, _| {
+                        seek_bounds.set(bounds);
 
-                                match event.phase {
-                                    TouchPhase::Started => {
-                                        if !started_on_bar {
-                                            return;
-                                        }
-                                        // Claim it: this drag is a scrub, not a scroll.
+                        let handle = handle.clone();
+                        window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Bubble {
+                                return;
+                            }
+                            let width = f32::from(bounds.size.width);
+                            let from_left =
+                                f32::from(event.start_position.x) - f32::from(bounds.origin.x);
+                            let started_on_bar =
+                                width > 0.0 && from_left >= 0.0 && from_left <= width;
+
+                            match event.phase {
+                                TouchPhase::Started => {
+                                    if started_on_bar {
                                         window.prevent_default();
-                                        let fraction = (from_left / width).clamp(0.0, 1.0);
-                                        let _ = handle.update(cx, |this, cx| {
-                                            this.scrubbing = Some(
-                                                f64::from(fraction) * this.state.duration.max(0.0),
-                                            );
-                                            cx.notify();
-                                        });
                                     }
-                                    TouchPhase::Moved => {
-                                        let _ = handle.update(cx, |this, cx| {
-                                            if this.scrubbing.is_some() {
-                                                this.update_scrub(event.position, cx);
-                                            }
+                                    let fraction = (from_left / width.max(1.0)).clamp(0.0, 1.0);
+                                    let _ = handle.update(cx, |this, cx| {
+                                        this.scrubbing = started_on_bar.then(|| {
+                                            f64::from(fraction) * this.state.duration.max(0.0)
                                         });
-                                    }
-                                    TouchPhase::Ended | TouchPhase::Cancelled => {
-                                        let _ = handle.update(cx, |this, cx| {
-                                            if let Some(position) = this.scrubbing.take() {
-                                                this.mpv.send(Command::Seek(position));
-                                            }
-                                            cx.notify();
-                                        });
-                                    }
+                                        cx.notify();
+                                    });
                                 }
-                            },
-                        );
+                                TouchPhase::Moved => {
+                                    let _ = handle.update(cx, |this, cx| {
+                                        if this.scrubbing.is_some() {
+                                            this.update_scrub(event.position, cx);
+                                        }
+                                    });
+                                }
+                                TouchPhase::Ended | TouchPhase::Cancelled => {
+                                    let _ = handle.update(cx, |this, cx| {
+                                        if let Some(position) = this.scrubbing.take() {
+                                            this.mpv.send(Command::Seek(position));
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        });
+
+                        let width = f32::from(bounds.size.width);
+                        let height = f32::from(bounds.size.height);
+                        if width <= 0.0 || height <= 0.0 {
+                            return;
+                        }
+                        let bar_height = if scrubbing { 12.0 } else { 6.0 };
+                        let x = f32::from(bounds.origin.x);
+                        let y = f32::from(bounds.origin.y) + (height - bar_height) / 2.0;
+
+                        let mut track = gpui::PathBuilder::fill();
+                        rounded_rect(&mut track, x, y, width, bar_height, bar_height / 2.0);
+                        if let Ok(path) = track.build() {
+                            window.paint_path(path, track_color);
+                        }
+
+                        let filled = width * fraction;
+                        if filled > 0.5 {
+                            let mut fill = gpui::PathBuilder::fill();
+                            rounded_rect(&mut fill, x, y, filled, bar_height, bar_height / 2.0);
+                            if let Ok(path) = fill.build() {
+                                window.paint_path(path, accent);
+                            }
+                        }
+
+                        let radius = if scrubbing { 11.0 } else { 6.0 };
+                        let center = point(px(x + filled), px(y + bar_height / 2.0));
+                        let mut thumb = gpui::PathBuilder::fill();
+                        circle(&mut thumb, center, radius);
+                        if let Ok(path) = thumb.build() {
+                            window.paint_path(path, if scrubbing { accent_on } else { accent });
+                        }
+                        if scrubbing {
+                            let mut inner = gpui::PathBuilder::fill();
+                            circle(&mut inner, center, radius - 4.0);
+                            if let Ok(path) = inner.build() {
+                                window.paint_path(path, accent);
+                            }
+                        }
                     },
                 )
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .bottom_0(),
+                .size_full(),
             )
     }
 
@@ -895,7 +905,17 @@ impl VideoApp {
 }
 
 impl Render for VideoApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let window_size = window.bounds().size;
+        let scale = window.scale_factor().round().max(1.0);
+        self.surface_size.set((
+            (f32::from(window_size.width) * scale) as i32,
+            (f32::from(window_size.height) * scale) as i32,
+        ));
+        if let Some(subsurface) = self.subsurface {
+            window.set_subsurface_size(subsurface, window_size);
+        }
+
         div()
             .size_full()
             .relative()
@@ -975,6 +995,28 @@ impl Render for VideoApp {
                 )
             })
     }
+}
+
+fn rounded_rect(builder: &mut gpui::PathBuilder, x: f32, y: f32, width: f32, height: f32, radius: f32) {
+    let r = radius.min(width / 2.0).min(height / 2.0);
+    builder.move_to(point(px(x + r), px(y)));
+    builder.line_to(point(px(x + width - r), px(y)));
+    builder.arc_to(point(px(r), px(r)), px(0.), false, true, point(px(x + width), px(y + r)));
+    builder.line_to(point(px(x + width), px(y + height - r)));
+    builder.arc_to(point(px(r), px(r)), px(0.), false, true, point(px(x + width - r), px(y + height)));
+    builder.line_to(point(px(x + r), px(y + height)));
+    builder.arc_to(point(px(r), px(r)), px(0.), false, true, point(px(x), px(y + height - r)));
+    builder.line_to(point(px(x), px(y + r)));
+    builder.arc_to(point(px(r), px(r)), px(0.), false, true, point(px(x + r), px(y)));
+    builder.close();
+}
+
+fn circle(builder: &mut gpui::PathBuilder, center: Point<Pixels>, radius: f32) {
+    let radii = point(px(radius), px(radius));
+    builder.move_to(point(center.x + px(radius), center.y));
+    builder.arc_to(radii, px(0.), false, true, point(center.x - px(radius), center.y));
+    builder.arc_to(radii, px(0.), false, true, point(center.x + px(radius), center.y));
+    builder.close();
 }
 
 fn main() {

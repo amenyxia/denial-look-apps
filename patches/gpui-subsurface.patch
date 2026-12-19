@@ -1,7 +1,7 @@
 diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui/src/platform.rs gpui-ashare/crates/gpui/src/platform.rs
 --- gpui/crates/gpui/src/platform.rs	2026-12-18 07:41:47.499759148 -0800
-+++ gpui-ashare/crates/gpui/src/platform.rs	2026-12-18 17:51:27.737777357 -0800
-@@ -1287,7 +1287,45 @@
++++ gpui-ashare/crates/gpui/src/platform.rs	2026-12-19 05:49:58.470684204 -0800
+@@ -1287,7 +1287,49 @@
  }
  
  #[expect(missing_docs)]
@@ -42,6 +42,10 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui/src/platform.rs g
 +    /// Moves a subsurface, in window (logical) coordinates.
 +    fn move_subsurface(&self, _subsurface: WaylandSubsurface, _position: Point<Pixels>) {}
 +
++    /// Sets the size a subsurface's content is scaled to, in window (logical)
++    /// coordinates.
++    fn set_subsurface_size(&self, _subsurface: WaylandSubsurface, _size: Size<Pixels>) {}
++
 +    /// Destroys a subsurface created by [`Self::create_subsurface`].
 +    fn destroy_subsurface(&self, _subsurface: WaylandSubsurface) {}
      fn bounds(&self) -> Bounds<Pixels>;
@@ -49,8 +53,8 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui/src/platform.rs g
      fn window_bounds(&self) -> WindowBounds;
 diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui/src/window.rs gpui-ashare/crates/gpui/src/window.rs
 --- gpui/crates/gpui/src/window.rs	2026-12-18 07:41:47.504759100 -0800
-+++ gpui-ashare/crates/gpui/src/window.rs	2026-12-18 17:51:27.756776849 -0800
-@@ -4024,6 +4024,27 @@
++++ gpui-ashare/crates/gpui/src/window.rs	2026-12-19 05:49:58.472643962 -0800
+@@ -4024,6 +4024,33 @@
      /// The scale factor of the display associated with the window. For example, it could
      /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
      /// be rendered as two pixels on screen.
@@ -68,6 +72,12 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui/src/window.rs gpu
 +    /// Moves a subsurface, in window (logical) coordinates.
 +    pub fn move_subsurface(&self, subsurface: crate::WaylandSubsurface, position: Point<Pixels>) {
 +        self.platform_window.move_subsurface(subsurface, position)
++    }
++
++    /// Sets the size a subsurface's content is scaled to, in window (logical)
++    /// coordinates.
++    pub fn set_subsurface_size(&self, subsurface: crate::WaylandSubsurface, size: Size<Pixels>) {
++        self.platform_window.set_subsurface_size(subsurface, size)
 +    }
 +
 +    /// Destroys a subsurface created by [`Self::create_subsurface`].
@@ -117,7 +127,7 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/sr
  delegate_noop!(WaylandClientStatePtr: ignore wl_data_device_manager::WlDataDeviceManager);
 diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/src/linux/wayland/window.rs gpui-ashare/crates/gpui_platform_linux/src/linux/wayland/window.rs
 --- gpui/crates/gpui_platform_linux/src/linux/wayland/window.rs	2026-12-18 07:41:47.512811106 -0800
-+++ gpui-ashare/crates/gpui_platform_linux/src/linux/wayland/window.rs	2026-12-19 04:48:59.872153606 -0800
++++ gpui-ashare/crates/gpui_platform_linux/src/linux/wayland/window.rs	2026-12-19 05:49:58.469993830 -0800
 @@ -17,7 +17,7 @@
  use wayland_client::WEnum;
  use wayland_client::{
@@ -136,7 +146,7 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/sr
      layer_shell::{Anchor, LayerShellNotSupportedError},
      popup::PopupOptions,
      px, size,
-@@ -114,12 +114,20 @@
+@@ -114,12 +114,21 @@
      tiling: Tiling,
  }
  
@@ -144,6 +154,7 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/sr
 +    handle: gpui::WaylandSubsurface,
 +    surface: wl_surface::WlSurface,
 +    subsurface: wl_subsurface::WlSubsurface,
++    viewport: Option<wp_viewport::WpViewport>,
 +}
 +
  pub struct WaylandWindowState {
@@ -157,7 +168,7 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/sr
      pub surface: wl_surface::WlSurface,
      app_id: Option<String>,
      appearance: WindowAppearance,
-@@ -656,6 +664,7 @@
+@@ -656,6 +665,7 @@
              surface_state,
              parent,
              children: FxHashMap::default(),
@@ -165,7 +176,7 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/sr
              surface,
              app_id: options.app_id,
              kde_blur: None,
-@@ -1865,6 +1874,88 @@
+@@ -1865,6 +1875,117 @@
  }
  
  impl PlatformWindow for WaylandWindow {
@@ -216,10 +227,18 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/sr
 +        let handle = WaylandSubsurface {
 +            surface: surface.id().as_ptr().cast::<c_void>(),
 +        };
++        let viewport = {
++            let globals = &state.globals;
++            globals
++                .viewporter
++                .as_ref()
++                .map(|viewporter| viewporter.get_viewport(&surface, &qh, ()))
++        };
 +        state.subsurfaces.push(SubsurfaceEntry {
 +            handle,
 +            surface,
 +            subsurface,
++            viewport,
 +        });
 +        Some(handle)
 +    }
@@ -238,6 +257,24 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/sr
 +        }
 +    }
 +
++    fn set_subsurface_size(&self, subsurface: WaylandSubsurface, size: Size<Pixels>) {
++        let state = self.borrow();
++        if let Some(entry) = state
++            .subsurfaces
++            .iter()
++            .find(|entry| entry.handle == subsurface)
++            && let Some(viewport) = &entry.viewport
++        {
++            // The destination is in surface-local (logical) coordinates, so
++            // the video always covers the same rectangle as the window,
++            // whatever the buffer or rotation does.
++            viewport.set_destination(
++                f32::from(size.width).round() as i32,
++                f32::from(size.height).round() as i32,
++            );
++        }
++    }
++
 +    fn destroy_subsurface(&self, subsurface: WaylandSubsurface) {
 +        let mut state = self.borrow_mut();
 +        if let Some(index) = state
@@ -246,6 +283,9 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/sr
 +            .position(|entry| entry.handle == subsurface)
 +        {
 +            let entry = state.subsurfaces.remove(index);
++            if let Some(viewport) = entry.viewport {
++                viewport.destroy();
++            }
 +            entry.subsurface.destroy();
 +            entry.surface.destroy();
 +        }
