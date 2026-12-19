@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Comment=Browse folders, network shares and the trash
+Exec=/usr/lib/files/files-gpui %U
+Icon=io.github.coffeecode3d.Files
+Terminal=false
+Categories=System;FileManager;Utility;
+MimeType=inode/directory;
+Keywords=files;folder;manager;browse;smb;sftp;trash;
+StartupNotify=true

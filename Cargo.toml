@@ -1,5 +1,10 @@
 [workspace]
-members = ["apps/audio-share", "apps/clockwork", "apps/video-player"]
+members = [
+    "apps/audio-share",
+    "apps/clockwork",
+    "apps/files",
+    "apps/video-player",
+]
 resolver = "3"
 
 # The UI toolkit is not on crates.io. These are sibling checkouts of

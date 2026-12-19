@@ -10,6 +10,7 @@ the same icons, motion and typography.
 | --- | --- |
 | [`audio-share`](apps/audio-share) | Client for [Audio Share](https://github.com/mkckr0/audio-share): listens to a server's audio over the network, with MPRIS so Denial's media card and lock screen control it. |
 | [`clockwork`](apps/clockwork) | Clocks, alarms with a background daemon, timer and stopwatch. |
+| [`files`](apps/files) | File manager for local folders, network shares and the trash, with thumbnails and a destination picker. |
 | [`video-player`](apps/video-player) | Video player with a libmpv backend and a GPUI frontend: local files and network URLs, touch controls, scrubbing and preferences. |
 
 ## Building
@@ -26,6 +27,7 @@ cd ..
 
 cargo build --release -p audio-share-gpui
 cargo build --release -p clockwork
+cargo build --release -p files-gpui
 cargo build --release -p video-player-gpui
 ```
 
@@ -52,3 +54,4 @@ Each app keeps its own license:
 - Audio Share: Apache-2.0 (it speaks the protocol of the Apache-2.0
   [Audio Share](https://github.com/mkckr0/audio-share) project)
 - Clockwork: GPL-3.0-or-later (it links Denial's GPL toolkit)
+- Files: GPL-3.0-or-later (it links Denial's GPL toolkit)

@@ -1305,6 +1305,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "files-gpui"
+version = "0.1.0"
+dependencies = [
+ "denial-look",
+ "denial-look-gpui",
+ "gpui",
+ "gpui_platform",
+ "image",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
