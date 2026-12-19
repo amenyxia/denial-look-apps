@@ -117,7 +117,7 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/sr
  delegate_noop!(WaylandClientStatePtr: ignore wl_data_device_manager::WlDataDeviceManager);
 diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/src/linux/wayland/window.rs gpui-ashare/crates/gpui_platform_linux/src/linux/wayland/window.rs
 --- gpui/crates/gpui_platform_linux/src/linux/wayland/window.rs	2026-12-18 07:41:47.512811106 -0800
-+++ gpui-ashare/crates/gpui_platform_linux/src/linux/wayland/window.rs	2026-12-18 18:19:24.108626899 -0800
++++ gpui-ashare/crates/gpui_platform_linux/src/linux/wayland/window.rs	2026-12-19 04:48:59.872153606 -0800
 @@ -17,7 +17,7 @@
  use wayland_client::WEnum;
  use wayland_client::{
@@ -165,7 +165,7 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/sr
              surface,
              app_id: options.app_id,
              kde_blur: None,
-@@ -1865,6 +1874,83 @@
+@@ -1865,6 +1874,88 @@
  }
  
  impl PlatformWindow for WaylandWindow {
@@ -204,6 +204,11 @@ diff -ruN '--exclude=target' '--exclude=.git' gpui/crates/gpui_platform_linux/sr
 +        // logical area as the window.
 +        surface.set_buffer_scale(scale);
 +        let subsurface = subcompositor.get_subsurface(&surface, &parent, &qh, ());
++        // Input belongs to the parent window: an empty input region keeps
++        // the compositor from targeting the subsurface.
++        let empty_region = compositor.create_region(&qh, ());
++        surface.set_input_region(Some(&empty_region));
++        empty_region.destroy();
 +        // The app draws into it on its own schedule, and GPUI's own UI stays
 +        // on top of it.
 +        subsurface.set_desync();
