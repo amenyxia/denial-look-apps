@@ -257,12 +257,14 @@ impl Mpv {
 
     /// Renders the next video frame into the current default framebuffer.
     /// Returns whether a frame was drawn.
-    pub fn render(&mut self, width: i32, height: i32) -> bool {
+    pub fn render(&mut self, width: i32, height: i32, force: bool) -> bool {
         if self.render.is_null() || width <= 0 || height <= 0 {
             return false;
         }
         unsafe {
-            if mpv_render_context_update(self.render) & 1 == 0 {
+            // Forced renders redraw the previous frame (mpv documents this),
+            // which is what a resize needs while paused or at end of file.
+            if !force && mpv_render_context_update(self.render) & 1 == 0 {
                 return false;
             }
             let mut fbo = MpvOpenglFbo {

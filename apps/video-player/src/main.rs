@@ -13,7 +13,7 @@ use denial_look::mobile::{GROUP_HEIGHT, ISLAND_GAP, TOUCH};
 use denial_look::{INSET, Look};
 use denial_look_gpui::input::TextInput;
 use denial_look_gpui::{
-    Icon, control_fill, glass_group, icon, island, island_run, say, solid,
+    Icon, backing, color, control_fill, glass_group, icon, island, island_run, say, solid,
 };
 use gpui::{
     App, AsyncApp, Bounds, Context, DispatchPhase, Div, Entity, Focusable, Font, FontWeight,
@@ -222,10 +222,12 @@ impl VideoApp {
                 (logical_height * scale) as i32,
             );
             self.surface_size.set((width, height));
+            let previous = gpu.size();
             gpu.resize(width, height);
+            let resized = gpu.size() != previous;
             gpu.make_current();
             let (width, height) = gpu.size();
-            if self.mpv.render(width, height) {
+            if self.mpv.render(width, height, resized) {
                 gpu.swap();
                 self.mpv.report_swap();
             }
@@ -1024,7 +1026,13 @@ impl Render for VideoApp {
             .relative()
             .key_context("VideoApp")
             .track_focus(&self.focus_handle)
-
+            .bg(if self.loaded {
+                solid(0x000000).opacity(0.0)
+            } else if self.settings.system_background {
+                backing(&self.look)
+            } else {
+                solid(0x000000)
+            })
             .font(self.font.clone())
             .text_color(solid(self.look.palette.foreground))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
@@ -1045,6 +1053,19 @@ impl Render for VideoApp {
                 cx.notify();
             }))
             .child(self.video_surface(cx))
+            .when(self.loaded, |root| {
+                // A little of the shell's glass tint over the picture, so the
+                // UI sits in the same world as the other apps.
+                root.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .bg(color(self.look.palette.glass, 0.16)),
+                )
+            })
             .when(!self.loaded && self.state.idle, |root| {
                 root.child(
                     div()
