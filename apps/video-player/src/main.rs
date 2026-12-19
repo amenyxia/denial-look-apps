@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use denial_look::mobile::{GROUP_HEIGHT, ISLAND_GAP, TOUCH};
+use denial_look::mobile::{GESTURE_INSET, GROUP_HEIGHT, ISLAND_GAP, TOUCH};
 use denial_look::{INSET, Look, Tween, decelerate, lerp, motion};
 use denial_look_gpui::input::{Submitted, TextInput};
 use denial_look_gpui::{
@@ -1134,7 +1134,9 @@ impl VideoApp {
             .absolute()
             .left(px(INSET))
             .right(px(INSET))
-            .bottom(px(INSET))
+            // Keep the transport clear of the shell's home-gesture zone so a
+            // tap on pause is never eaten by the navigation pill.
+            .bottom(px(GESTURE_INSET + INSET))
             .child(
                 self.over_video(glass_group(&self.look))
                     .p(px(12.))
