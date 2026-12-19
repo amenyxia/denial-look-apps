@@ -141,6 +141,17 @@ impl Mpv {
                     ("idle", "yes"),
                     ("keep-open", "yes"),
                     ("audio-client-name", "Audio Share Video"),
+                    // Draw the UI in GPUI, never in mpv: no on-screen
+                    // controls, messages or key bindings on the video plane.
+                    ("osc", "no"),
+                    ("osd-level", "0"),
+                    ("osd-bar", "no"),
+                    ("osd-msg1", ""),
+                    ("osd-msg2", ""),
+                    ("osd-msg3", ""),
+                    ("input-default-bindings", "no"),
+                    ("input-vo-keyboard", "no"),
+                    ("load-scripts", "no"),
                 ] {
                     let name = CString::new(name).unwrap();
                     let value = CString::new(value).unwrap();

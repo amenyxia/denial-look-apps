@@ -10,17 +10,18 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use denial_look::mobile::{GROUP_HEIGHT, ISLAND_GAP, TOUCH};
-use denial_look::{INSET, Look};
-use denial_look_gpui::input::TextInput;
+use denial_look::{INSET, Look, Tween, decelerate, lerp, motion};
+use denial_look_gpui::input::{Submitted, TextInput};
 use denial_look_gpui::{
-    Icon, backing, control_fill, glass_group, icon, island, island_run, say, solid,
+    Icon, backing, color, control_fill, glass_group, icon, island, island_run, modal_layer, say,
+    solid,
 };
 use gpui::{
     App, AsyncApp, Bounds, Context, DispatchPhase, Div, Entity, Focusable, Font, FontWeight,
-    Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, SharedString,
-    Stateful, Task, TitlebarOptions, TouchDragEvent, TouchPhase, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px,
-    size,
+    Hsla, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render,
+    SharedString, Stateful, Task, TitlebarOptions, TouchDragEvent, TouchPhase, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, canvas, div, point,
+    prelude::*, px, size,
 };
 use gpui_platform::application;
 
@@ -29,36 +30,50 @@ use crate::mpv::{Command, Mpv, PlaybackState, ScaleMode};
 
 const PAD: f32 = 14.0;
 
-/// A short eased fade, for controls that appear and disappear.
+actions!(video_player, [Back]);
+
+/// A short eased fade, for controls that appear and disappear, on Denial's
+/// glass group timing and decelerate curve.
 #[derive(Clone, Copy)]
 struct Fade {
     from: f32,
     to: f32,
-    started: Instant,
-    millis: f32,
+    tween: Option<Tween>,
 }
 
 impl Fade {
     fn settled(value: f32) -> Self {
-        Self { from: value, to: value, started: Instant::now(), millis: 0.0 }
+        Self { from: value, to: value, tween: None }
     }
 
-    fn to_value(from: f32, to: f32) -> Self {
-        Self { from, to, started: Instant::now(), millis: 160.0 }
-    }
-
-    fn value(&self) -> f32 {
-        if self.millis <= 0.0 {
-            return self.to;
+    fn to_value(&mut self, from: f32, to: f32, look: &Look) {
+        if (from - to).abs() < 0.001 {
+            *self = Self::settled(to);
+        } else {
+            *self = Self {
+                from,
+                to,
+                tween: Some(look.tween(motion::GROUP_FADE)),
+            };
         }
-        let t = (self.started.elapsed().as_secs_f32() * 1000.0 / self.millis).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - t).powi(3);
-        self.from + (self.to - self.from) * eased
     }
 
-    fn running(&self) -> bool {
-        self.millis > 0.0 && self.started.elapsed().as_secs_f32() * 1000.0 < self.millis
+    fn value(&self, now: Instant) -> f32 {
+        match self.tween {
+            Some(tween) => lerp(self.from, self.to, decelerate(tween.progress(now))),
+            None => self.to,
+        }
     }
+
+    fn running(&self, now: Instant) -> bool {
+        self.tween.is_some_and(|tween| tween.running(now))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    Open,
+    Prefs,
 }
 
 pub struct VideoApp {
@@ -74,8 +89,9 @@ pub struct VideoApp {
     settings: Settings,
     loaded: bool,
     controls: bool,
-    show_open: bool,
-    show_prefs: bool,
+    panel: Option<Panel>,
+    panel_motion: Option<Tween>,
+    panel_closing: Option<Tween>,
 
     scrubbing: Option<f64>,
     seek_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -139,6 +155,8 @@ impl VideoApp {
             eprintln!("no wayland handles");
         }
 
+        let has_initial = initial.is_some();
+        let panel_motion = (!has_initial).then(|| look.tween(motion::IN));
         let mut view = Self {
             look,
             font,
@@ -155,8 +173,9 @@ impl VideoApp {
             settings,
             loaded: false,
             controls: true,
-            show_open: true,
-            show_prefs: false,
+            panel: (!has_initial).then_some(Panel::Open),
+            panel_motion,
+            panel_closing: None,
             scrubbing: None,
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
             video_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -174,8 +193,11 @@ impl VideoApp {
             _subscriptions: insets.into_iter().collect(),
         };
 
-        let focus = view.url.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+        view._subscriptions.push(cx.subscribe_in(
+            &view.url,
+            window,
+            |this, _, _: &Submitted, window, cx| this.open_media(window, cx),
+        ));
         view.mpv.send(Command::SetHwdec(hwdec));
         view.mpv.send(Command::SetScale(match view.settings.scale_mode.as_str() {
             "fill" => ScaleMode::Fill,
@@ -184,7 +206,7 @@ impl VideoApp {
         }));
         if let Some(url) = initial {
             view.url.update(cx, |input, cx| input.set_text(url, cx));
-            view.open_media(cx);
+            view.open_media(window, cx);
         }
         view
     }
@@ -205,7 +227,7 @@ impl VideoApp {
     }
 
     fn wait(&self) -> Duration {
-        if self.controls_fade.running() || self.seek_feedback.is_some() {
+        if self.seek_feedback.is_some() {
             return Duration::from_millis(16);
         }
         if self.state.paused || self.state.idle {
@@ -250,7 +272,7 @@ impl VideoApp {
 
         // Hide the chrome a few seconds after the last interaction, like any
         // other player, but keep it up while paused, scrubbing or in a panel.
-        if self.controls && !self.show_open && !self.show_prefs {
+        if self.controls && self.loaded && self.panel.is_none() {
             if self.state.paused || self.scrubbing.is_some() {
                 self.controls_deadline = Some(Instant::now() + Duration::from_secs(4));
             } else if self.controls_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -263,33 +285,95 @@ impl VideoApp {
         }
     }
 
-    fn open_media(&mut self, cx: &mut Context<Self>) {
+    fn open_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let url = self.url.read(cx).text().trim().to_owned();
         if url.is_empty() {
             return;
         }
         self.mpv.send(Command::Load(url));
         self.loaded = true;
-        self.show_open = false;
-        self.controls = true;
+        self.scrubbing = None;
+        self.seek_feedback = None;
+        self.reveal_controls();
+        self.close_panel(window, cx);
         cx.notify();
     }
 
     fn reveal_controls(&mut self) {
-        let from = self.controls_fade.value();
+        let now = Instant::now();
+        let from = self.controls_fade.value(now);
         self.controls = true;
-        self.controls_fade = Fade::to_value(from, 1.0);
-        self.controls_deadline = Some(Instant::now() + Duration::from_secs(4));
+        self.controls_fade.to_value(from, 1.0, &self.look);
+        self.controls_deadline = Some(now + Duration::from_secs(4));
     }
 
     fn conceal_controls(&mut self) {
-        let from = self.controls_fade.value();
+        let now = Instant::now();
+        let from = self.controls_fade.value(now);
         self.controls = false;
-        self.controls_fade = Fade::to_value(from, 0.0);
+        self.controls_fade.to_value(from, 0.0, &self.look);
         self.controls_deadline = None;
     }
 
+    /// 0 as a panel starts to rise in, 1 once it is in place (or the reverse
+    /// while it leaves).
+    fn panel_appear(&self, now: Instant) -> f32 {
+        if let Some(closing) = self.panel_closing {
+            return 1.0 - decelerate(closing.progress(now));
+        }
+        self.panel_motion
+            .map_or(1.0, |motion| decelerate(motion.progress(now)))
+    }
+
+    /// Opens a panel, rising in, or closes it when it is already open.
+    fn toggle_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel == Some(panel) && self.panel_closing.is_none() {
+            // With nothing loaded the open panel is the whole screen, so the
+            // archive button keeps it up.
+            if panel == Panel::Open && !self.loaded {
+                return;
+            }
+            self.close_panel(window, cx);
+        } else {
+            self.panel = Some(panel);
+            self.panel_motion = Some(self.look.tween(motion::IN));
+            self.panel_closing = None;
+            if panel != Panel::Open {
+                // Leave the URL field's focus behind when switching away, so
+                // the keyboard and caret go with it.
+                window.focus(&self.focus_handle, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Starts a panel leaving; it stays drawn until the tween ends.
+    fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.is_some() && self.panel_closing.is_none() {
+            // Release the URL field so the on-screen keyboard leaves with
+            // the panel.
+            window.focus(&self.focus_handle, cx);
+            self.panel_closing = Some(self.look.tween(motion::OUT));
+            if self.loaded {
+                self.reveal_controls();
+            }
+            cx.notify();
+        }
+    }
+
+    /// Drops a panel once its leaving tween is done.
+    fn settle_panel(&mut self, now: Instant) {
+        if self.panel_closing.is_some_and(|closing| !closing.running(now)) {
+            self.panel_closing = None;
+            self.panel_motion = None;
+            self.panel = None;
+        }
+    }
+
     fn tap_video(&mut self, window: &mut Window, position: Point<Pixels>) {
+        if !self.loaded || self.panel.is_some() {
+            return;
+        }
         let now = Instant::now();
         let double = self
             .last_tap
@@ -354,6 +438,28 @@ impl VideoApp {
             .child(text.into())
     }
 
+    /// Panels, bars and controls sit over the video plane while a file is
+    /// loaded, where smoke glass would let the picture fight the text. Tint
+    /// them deep with the palette's canvas so labels stay readable over any
+    /// frame, in either appearance.
+    fn over_video(&self, surface: Div) -> Div {
+        if self.loaded {
+            surface.bg(color(self.look.palette.canvas, 0.90))
+        } else {
+            surface
+        }
+    }
+
+    fn back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel_closing.is_none()
+            && self.panel.is_some_and(|panel| self.loaded || panel != Panel::Open)
+        {
+            self.close_panel(window, cx);
+        } else {
+            window.remove_window();
+        }
+    }
+
     fn play_glyph(&self, playing: bool, ink: Hsla) -> gpui::AnyElement {
         if playing {
             div()
@@ -388,7 +494,7 @@ impl VideoApp {
         id: &'static str,
         glyph: Icon,
         cx: &mut Context<Self>,
-        on: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        on: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
         div()
             .id(id)
@@ -399,8 +505,8 @@ impl VideoApp {
             .justify_center()
             .bg(control_fill(&self.look))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                on(this, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on(this, window, cx);
                 cx.notify();
             }))
             .child(icon(glyph, px(20.), solid(self.look.palette.foreground)))
@@ -514,14 +620,20 @@ impl VideoApp {
 
                             match event.phase {
                                 TouchPhase::Started => {
-                                    if started_on_bar {
-                                        window.prevent_default();
+                                    // A panel over the controls owns the touch;
+                                    // the bar must not scrub under it.
+                                    let blocked = handle
+                                        .update(cx, |this, _| this.panel.is_some())
+                                        .unwrap_or(true);
+                                    if !started_on_bar || blocked {
+                                        return;
                                     }
+                                    window.prevent_default();
                                     let fraction = (from_left / width.max(1.0)).clamp(0.0, 1.0);
                                     let _ = handle.update(cx, |this, cx| {
-                                        this.scrubbing = started_on_bar.then(|| {
-                                            f64::from(fraction) * this.state.duration.max(0.0)
-                                        });
+                                        this.scrubbing = Some(
+                                            f64::from(fraction) * this.state.duration.max(0.0),
+                                        );
                                         cx.notify();
                                     });
                                 }
@@ -591,7 +703,6 @@ impl VideoApp {
         let playing = !self.state.paused;
         let ink = solid(self.look.on_accent);
         let time = self.scrubbing.unwrap_or(self.state.time);
-        let step = self.settings.seek_step;
 
         div()
             .flex()
@@ -614,7 +725,8 @@ impl VideoApp {
                     .items_center()
                     .gap(px(8.))
                     .child(self.text_button("rewind", "−10s", cx, move |this, _| {
-                        this.mpv.send(Command::SeekBy(-step))
+                        this.reveal_controls();
+                        this.mpv.send(Command::SeekBy(-10.0));
                     }))
                     .child(
                         div()
@@ -627,12 +739,14 @@ impl VideoApp {
                             .bg(solid(self.look.accent))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, _| {
+                                this.reveal_controls();
                                 this.mpv.send(Command::TogglePause);
                             }))
                             .child(self.play_glyph(playing, ink)),
                     )
                     .child(self.text_button("forward", "+10s", cx, move |this, _| {
-                        this.mpv.send(Command::SeekBy(step))
+                        this.reveal_controls();
+                        this.mpv.send(Command::SeekBy(10.0));
                     })),
             )
             .child(
@@ -646,7 +760,10 @@ impl VideoApp {
                         "mute",
                         if self.state.muted { Icon::Mute } else { Icon::Speaker },
                         cx,
-                        |this, _| this.mpv.send(Command::ToggleMute),
+                        |this, _, _| {
+                            this.reveal_controls();
+                            this.mpv.send(Command::ToggleMute);
+                        },
                     ))
                     .child(
                         div()
@@ -658,7 +775,11 @@ impl VideoApp {
                             .justify_center()
                             .bg(control_fill(&self.look))
                             .cursor_pointer()
-                            .on_click(cx.listener(|_, _, window, _| window.toggle_fullscreen()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reveal_controls();
+                                window.toggle_fullscreen();
+                                cx.notify();
+                            }))
                             .child(icon(Icon::FitScreen, px(20.), solid(self.look.palette.foreground))),
                     ),
             )
@@ -677,7 +798,7 @@ impl VideoApp {
             .right(px(INSET))
             .h(px(GROUP_HEIGHT))
             .child(
-                glass_group(&self.look)
+                self.over_video(glass_group(&self.look))
                     .size_full()
                     .flex()
                     .items_center()
@@ -691,13 +812,11 @@ impl VideoApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
-                    .child(self.round_button("open", Icon::Archive, cx, |this, _| {
-                        this.show_open = !this.show_open;
-                        this.show_prefs = false;
+                    .child(self.round_button("open", Icon::Archive, cx, |this, window, cx| {
+                        this.toggle_panel(Panel::Open, window, cx);
                     }))
-                    .child(self.round_button("prefs", Icon::Settings, cx, |this, _| {
-                        this.show_prefs = !this.show_prefs;
-                        this.show_open = false;
+                    .child(self.round_button("prefs", Icon::Settings, cx, |this, window, cx| {
+                        this.toggle_panel(Panel::Prefs, window, cx);
                     })),
             )
     }
@@ -746,14 +865,19 @@ impl VideoApp {
             .child(div().size(px(20.)).rounded_full().bg(knob))
     }
 
-    fn open_panel(&self, cx: &mut Context<Self>) -> Div {
+    fn open_panel(&self, appear: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        let rise = motion::IN_RISE * (1.0 - appear);
         div()
+            .id("open-panel")
+            .occlude()
+            .on_click(|_, _, cx| cx.stop_propagation())
             .absolute()
-            .top(px(self.status_top + INSET + GROUP_HEIGHT + 12.))
+            .top(px(self.status_top + INSET + GROUP_HEIGHT + 12. + rise))
             .left(px(INSET))
             .right(px(INSET))
+            .opacity(appear)
             .child(
-                island(&self.look)
+                self.over_video(island(&self.look))
                     .p(px(PAD))
                     .flex()
                     .flex_col()
@@ -785,30 +909,38 @@ impl VideoApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
                                     .child(say("Open"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.open_media(cx))),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_media(window, cx)
+                                    })),
                             ),
                     ),
             )
     }
 
-    fn preferences(&self, cx: &mut Context<Self>) -> Div {
+    fn preferences(&self, appear: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let speed = self.state.speed;
-        let hwdec = if self.state.hwdec.is_empty() {
-            "not active".to_owned()
-        } else {
-            self.state.hwdec.clone()
+        // mpv reports "no" when it falls back to software decoding (no
+        // usable hardware decoder on the device, or the toggle is off).
+        let hwdec = match self.state.hwdec.as_str() {
+            "" | "no" => "Software".to_owned(),
+            other => other.to_owned(),
         };
+        let rise = motion::IN_RISE * (1.0 - appear);
 
         div()
+            .id("prefs-panel")
+            .occlude()
+            .on_click(|_, _, cx| cx.stop_propagation())
             .absolute()
-            .top(px(self.status_top + INSET + GROUP_HEIGHT + 12.))
+            .top(px(self.status_top + INSET + GROUP_HEIGHT + 12. + rise))
             .left(px(INSET))
             .right(px(INSET))
+            .opacity(appear)
             .flex()
             .flex_col()
             .gap(px(ISLAND_GAP))
             .child(
-                island(&self.look)
+                self.over_video(island(&self.look))
                     .p(px(PAD))
                     .flex()
                     .flex_col()
@@ -892,7 +1024,7 @@ impl VideoApp {
                     ),
             )
             .child(
-                island(&self.look)
+                self.over_video(island(&self.look))
                     .p(px(PAD))
                     .flex()
                     .flex_col()
@@ -970,7 +1102,7 @@ impl VideoApp {
                     .child(self.secondary(format!("Current decoder: {hwdec}"), 13.)),
             )
             .child(
-                island(&self.look)
+                self.over_video(island(&self.look))
                     .p(px(PAD))
                     .flex()
                     .flex_col()
@@ -981,10 +1113,13 @@ impl VideoApp {
                         this.settings.save();
                         cx.notify();
                     }))
-                    .child(self.secondary("Off keeps the player black, like Clockwork.", 12.)),
+                    .child(self.secondary(
+                        "Fit shows the wallpaper around the picture; off keeps the player black.",
+                        12.,
+                    )),
             )
             .child(
-                island(&self.look)
+                self.over_video(island(&self.look))
                     .p(px(PAD))
                     .flex()
                     .justify_between()
@@ -1001,7 +1136,7 @@ impl VideoApp {
             .right(px(INSET))
             .bottom(px(INSET))
             .child(
-                glass_group(&self.look)
+                self.over_video(glass_group(&self.look))
                     .p(px(12.))
                     .flex()
                     .flex_col()
@@ -1014,6 +1149,8 @@ impl VideoApp {
 
 impl Render for VideoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        self.settle_panel(now);
         if let Some((surface_extent, scale)) = window.wayland_surface_metrics() {
             let (window_width, window_height) =
                 (f32::from(surface_extent.width), f32::from(surface_extent.height));
@@ -1045,11 +1182,32 @@ impl Render for VideoApp {
             }
         }
 
+        let controls_opacity = if self.loaded {
+            self.controls_fade.value(now)
+        } else {
+            1.0
+        };
+        let panel_appear = self.panel_appear(now);
+        let panel = self.panel;
+        // With nothing loaded the open panel is the screen itself; every
+        // other panel dismisses on an outside tap, back to the video or idle.
+        let dismissible = panel.is_some_and(|panel| self.loaded || panel != Panel::Open);
+        let animating = self.controls_fade.running(now)
+            || self
+                .panel_motion
+                .is_some_and(|motion| motion.running(now))
+            || self
+                .panel_closing
+                .is_some_and(|motion| motion.running(now))
+            || self.seek_feedback.is_some();
+        denial_look_gpui::motion::drive(window, animating);
+
         div()
             .size_full()
             .relative()
             .key_context("VideoApp")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::back))
             // While a video is loaded the window stays transparent: the
             // tinted backing would sit over the video plane. The idle screen
             // uses the same backing as the other apps.
@@ -1080,25 +1238,40 @@ impl Render for VideoApp {
                 cx.notify();
             }))
             .child(self.video_surface(cx))
-            .when(!self.loaded && self.state.idle, |root| {
+            .when(!self.loaded && self.state.idle && self.panel.is_none(), |root| {
                 root.child(
                     div()
                         .absolute()
-                        .top(px(self.status_top + INSET))
-                        .left(px(INSET))
-                        .right(px(INSET))
-                        .text_size(px(13.))
+                        .top(px(self.status_top + INSET + GROUP_HEIGHT + 16.))
+                        .left(px(INSET + 4.))
+                        .right(px(INSET + 4.))
+                        .text_size(px(14.))
                         .text_color(solid(self.look.palette.secondary))
                         .child(say("Open a file or stream with the archive button.")),
                 )
             })
-            .when(self.controls || !self.loaded, |root| {
-                root.child(self.top_bar(cx).opacity(self.controls_fade.value()))
+            .when(!self.loaded || controls_opacity > 0.01, |root| {
+                root.child(self.top_bar(cx).opacity(controls_opacity))
             })
-            .when(self.show_open, |root| root.child(self.open_panel(cx)))
-            .when(self.show_prefs, |root| root.child(self.preferences(cx)))
-            .when(self.loaded && self.controls_fade.value() > 0.01, |root| {
-                root.child(self.bottom_controls(cx).opacity(self.controls_fade.value()))
+            .when(self.loaded && controls_opacity > 0.01, |root| {
+                root.child(self.bottom_controls(cx).opacity(controls_opacity))
+            })
+            .when(dismissible, |root| {
+                root.child(
+                    modal_layer(motion::DIM_ALPHA * panel_appear)
+                        .id("panel-dismiss")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.panel_closing.is_none() {
+                                this.close_panel(window, cx);
+                            }
+                        })),
+                )
+            })
+            .when_some(panel, |root, panel| {
+                root.child(match panel {
+                    Panel::Open => self.open_panel(panel_appear, cx),
+                    Panel::Prefs => self.preferences(panel_appear, cx),
+                })
             })
             .when_some(self.seek_feedback.map(|(delta, at)| (delta, at)), |root, (delta, at)| {
                 let elapsed = at.elapsed().as_secs_f32();
@@ -1186,6 +1359,10 @@ fn main() {
         .with_assets(denial_look_gpui::Assets)
         .run(|cx: &mut App| {
             denial_look_gpui::zoom_app(denial_look::Surface::Window);
+            cx.bind_keys([
+                KeyBinding::new("back", Back, None),
+                KeyBinding::new("escape", Back, None),
+            ]);
             denial_look_gpui::input::bind_keys(cx);
 
             let bounds = Bounds::centered(None, size(px(540.), px(1100.)), cx);
