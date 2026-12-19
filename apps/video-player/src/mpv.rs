@@ -100,6 +100,19 @@ pub enum Command {
     CycleSubtitle,
     SetSpeed(f64),
     SetHwdec(bool),
+    SetScale(ScaleMode),
+    ZoomBy(f64),
+    SetZoom(f64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ScaleMode {
+    /// Whole picture, letterboxed.
+    Fit,
+    /// Whole screen, cropping the overflow.
+    Fill,
+    /// Whole screen, ignoring the aspect ratio.
+    Stretch,
 }
 
 pub struct Mpv {
@@ -201,6 +214,20 @@ impl Mpv {
             Command::CycleAudio => command_string(self.handle, "cycle audio"),
             Command::CycleSubtitle => command_string(self.handle, "cycle sub"),
             Command::SetSpeed(speed) => set_double(self.handle, "speed", speed),
+            Command::SetScale(mode) => {
+                let command = match mode {
+                    ScaleMode::Fit => "set panscan 0; set keepaspect yes",
+                    ScaleMode::Fill => "set keepaspect yes; set panscan 1",
+                    ScaleMode::Stretch => "set keepaspect no; set panscan 0",
+                };
+                command_string(self.handle, command);
+            }
+            Command::ZoomBy(delta) => {
+                command_string(self.handle, &format!("add video-zoom {delta:.2}"));
+            }
+            Command::SetZoom(zoom) => {
+                command_string(self.handle, &format!("set video-zoom {zoom:.2}"));
+            }
             Command::SetHwdec(enabled) => unsafe {
                 let name = CString::new("hwdec").unwrap();
                 let value = CString::new(if enabled { "auto" } else { "no" }).unwrap();

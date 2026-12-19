@@ -26,7 +26,7 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::config::Settings;
-use crate::mpv::{Command, Mpv, PlaybackState};
+use crate::mpv::{Command, Mpv, PlaybackState, ScaleMode};
 
 const PAD: f32 = 14.0;
 
@@ -168,6 +168,11 @@ impl VideoApp {
         let focus = view.url.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         view.mpv.send(Command::SetHwdec(hwdec));
+        view.mpv.send(Command::SetScale(match view.settings.scale_mode.as_str() {
+            "fill" => ScaleMode::Fill,
+            "stretch" => ScaleMode::Stretch,
+            _ => ScaleMode::Fit,
+        }));
         if let Some(url) = initial {
             view.url.update(cx, |input, cx| input.set_text(url, cx));
             view.open_media(cx);
@@ -853,6 +858,69 @@ impl VideoApp {
                     .flex_col()
                     .gap(px(10.))
                     .child(self.label("Video"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(self.secondary("Scaling", 14.))
+                            .child(div().flex_1())
+                            .children(["fit", "fill", "stretch"].into_iter().enumerate().map(|(index, mode)| {
+                                let selected = self.settings.scale_mode == mode;
+                                let scale_mode = match index {
+                                    1 => ScaleMode::Fill,
+                                    2 => ScaleMode::Stretch,
+                                    _ => ScaleMode::Fit,
+                                };
+                                div()
+                                    .id(("scale-mode", index))
+                                    .px(px(10.))
+                                    .h(px(32.))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(13.))
+                                    .when(selected, |chip| {
+                                        chip.bg(solid(self.look.accent))
+                                            .text_color(solid(self.look.on_accent))
+                                    })
+                                    .when(!selected, |chip| chip.bg(control_fill(&self.look)))
+                                    .child(say(match mode {
+                                        "fill" => "Fill",
+                                        "stretch" => "Stretch",
+                                        _ => "Fit",
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.scale_mode = mode.to_owned();
+                                        this.settings.save();
+                                        this.mpv.send(Command::SetScale(scale_mode));
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(self.secondary("Zoom", 14.))
+                            .child(div().flex_1())
+                            .child(self.text_button("zoom-out", "−", cx, |this, _| {
+                                this.mpv.send(Command::ZoomBy(-0.1))
+                            }))
+                            .child(self.text_button("zoom-reset", "Reset", cx, |this, _| {
+                                this.mpv.send(Command::SetZoom(0.0));
+                                this.mpv.send(Command::SetScale(match this.settings.scale_mode.as_str() {
+                                    "fill" => ScaleMode::Fill,
+                                    "stretch" => ScaleMode::Stretch,
+                                    _ => ScaleMode::Fit,
+                                }));
+                            }))
+                            .child(self.text_button("zoom-in", "+", cx, |this, _| {
+                                this.mpv.send(Command::ZoomBy(0.1))
+                            })),
+                    )
                     .child(self.toggle_row("Hardware Decode", "hwdec-toggle", self.settings.hwdec, cx, |this, cx| {
                         this.settings.hwdec = !this.settings.hwdec;
                         this.settings.save();

@@ -8,6 +8,7 @@ pub struct Settings {
     pub seek_step: f64,
     pub hwdec: bool,
     pub system_background: bool,
+    pub scale_mode: String,
 }
 
 impl Default for Settings {
@@ -17,6 +18,7 @@ impl Default for Settings {
             seek_step: 10.0,
             hwdec: true,
             system_background: false,
+            scale_mode: "fit".into(),
         }
     }
 }
@@ -44,6 +46,7 @@ impl Settings {
                 "seek_step" => settings.seek_step = value.parse().unwrap_or(10.0),
                 "hwdec" => settings.hwdec = value != "false",
                 "system_background" => settings.system_background = value == "true",
+                "scale_mode" => settings.scale_mode = value.to_owned(),
                 _ => {}
             }
         }
@@ -58,8 +61,8 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         let text = format!(
-            "render_width={}\nseek_step={}\nhwdec={}\nsystem_background={}\n",
-            self.render_width, self.seek_step, self.hwdec, self.system_background
+            "render_width={}\nseek_step={}\nhwdec={}\nsystem_background={}\nscale_mode={}\n",
+            self.render_width, self.seek_step, self.hwdec, self.system_background, self.scale_mode
         );
         let _ = std::fs::write(path, text);
     }
