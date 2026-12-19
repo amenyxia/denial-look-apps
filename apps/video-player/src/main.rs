@@ -60,17 +60,6 @@ impl Fade {
     }
 }
 
-/// Drag payload for the seek bar: it exists only to receive drag-move events.
-struct SeekDrag;
-
-struct SeekGhost;
-
-impl Render for SeekGhost {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size(px(0.))
-    }
-}
-
 pub struct VideoApp {
     look: Look,
     font: Font,
@@ -436,12 +425,6 @@ impl VideoApp {
         let seek_bounds = self.seek_bounds.clone();
 
         let scrubbing = self.scrubbing.is_some();
-        let commit = move |this: &mut Self, cx: &mut Context<Self>| {
-            if let Some(position) = this.scrubbing.take() {
-                this.mpv.send(Command::Seek(position));
-            }
-            cx.notify();
-        };
 
         div()
             .id("seek-bar")
@@ -456,34 +439,6 @@ impl VideoApp {
                     this.update_scrub(event.position, cx);
                 }),
             )
-            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                if this.scrubbing.is_some() {
-                    this.update_scrub(event.position, cx);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| commit(this, cx)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| commit(this, cx)),
-            )
-            .on_drag(SeekDrag, |_, _, window, cx| {
-                let _ = window;
-                cx.new(|_| SeekGhost)
-            })
-            .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<SeekDrag>, _, cx| {
-                let bounds = event.bounds;
-                let width = f32::from(bounds.size.width);
-                if width > 0.0 {
-                    let fraction = ((f32::from(event.event.position.x) - f32::from(bounds.origin.x))
-                        / width)
-                        .clamp(0.0, 1.0);
-                    this.scrubbing = Some(f64::from(fraction) * this.state.duration.max(0.0));
-                    cx.notify();
-                }
-            }))
             .child(
                 div()
                     .relative()
@@ -922,6 +877,23 @@ impl Render for VideoApp {
             })
             .font(self.font.clone())
             .text_color(solid(self.look.palette.foreground))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.scrubbing.is_some() {
+                    this.update_scrub(event.position, cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if let Some(position) = this.scrubbing.take() {
+                    this.mpv.send(Command::Seek(position));
+                }
+                cx.notify();
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if let Some(position) = this.scrubbing.take() {
+                    this.mpv.send(Command::Seek(position));
+                }
+                cx.notify();
+            }))
             .child(self.video_surface(cx))
             .when(!self.loaded && self.state.idle, |root| {
                 root.child(
