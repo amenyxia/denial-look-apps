@@ -28,6 +28,49 @@ use crate::mpv::{Command, Mpv, PlaybackState};
 
 const PAD: f32 = 14.0;
 
+/// A short eased fade, for controls that appear and disappear.
+#[derive(Clone, Copy)]
+struct Fade {
+    from: f32,
+    to: f32,
+    started: Instant,
+    millis: f32,
+}
+
+impl Fade {
+    fn settled(value: f32) -> Self {
+        Self { from: value, to: value, started: Instant::now(), millis: 0.0 }
+    }
+
+    fn to_value(from: f32, to: f32) -> Self {
+        Self { from, to, started: Instant::now(), millis: 160.0 }
+    }
+
+    fn value(&self) -> f32 {
+        if self.millis <= 0.0 {
+            return self.to;
+        }
+        let t = (self.started.elapsed().as_secs_f32() * 1000.0 / self.millis).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.from + (self.to - self.from) * eased
+    }
+
+    fn running(&self) -> bool {
+        self.millis > 0.0 && self.started.elapsed().as_secs_f32() * 1000.0 < self.millis
+    }
+}
+
+/// Drag payload for the seek bar: it exists only to receive drag-move events.
+struct SeekDrag;
+
+struct SeekGhost;
+
+impl Render for SeekGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size(px(0.))
+    }
+}
+
 pub struct VideoApp {
     look: Look,
     font: Font,
@@ -50,6 +93,7 @@ pub struct VideoApp {
     video_bounds: Rc<Cell<Bounds<Pixels>>>,
     seek_feedback: Option<(f64, Instant)>,
     last_tap: Option<Instant>,
+    controls_fade: Fade,
 
     _ticker: Task<()>,
     _subscriptions: Vec<gpui::Subscription>,
@@ -96,6 +140,7 @@ impl VideoApp {
             video_bounds: Rc::new(Cell::new(Bounds::default())),
             seek_feedback: None,
             last_tap: None,
+            controls_fade: Fade::settled(1.0),
             _ticker: cx.spawn(async move |this, cx| Self::tick_forever(this, cx).await),
             _subscriptions: insets.into_iter().collect(),
         };
@@ -127,6 +172,9 @@ impl VideoApp {
     }
 
     fn wait(&self) -> Duration {
+        if self.controls_fade.running() || self.seek_feedback.is_some() {
+            return Duration::from_millis(16);
+        }
         if self.state.paused || self.state.idle {
             Duration::from_millis(250)
         } else {
@@ -192,8 +240,14 @@ impl VideoApp {
             } else {
                 window.toggle_fullscreen();
             }
+            // A seek or fullscreen change keeps the controls up.
+            let from = self.controls_fade.value();
+            self.controls = true;
+            self.controls_fade = Fade::to_value(from, 1.0);
         } else {
+            let from = self.controls_fade.value();
             self.controls = !self.controls;
+            self.controls_fade = Fade::to_value(from, if self.controls { 1.0 } else { 0.0 });
         }
     }
 
@@ -415,6 +469,21 @@ impl VideoApp {
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| commit(this, cx)),
             )
+            .on_drag(SeekDrag, |_, _, window, cx| {
+                let _ = window;
+                cx.new(|_| SeekGhost)
+            })
+            .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<SeekDrag>, _, cx| {
+                let bounds = event.bounds;
+                let width = f32::from(bounds.size.width);
+                if width > 0.0 {
+                    let fraction = ((f32::from(event.event.position.x) - f32::from(bounds.origin.x))
+                        / width)
+                        .clamp(0.0, 1.0);
+                    this.scrubbing = Some(f64::from(fraction) * this.state.duration.max(0.0));
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .relative()
@@ -429,19 +498,15 @@ impl VideoApp {
                             .bg(solid(self.look.accent))
                             .w(relative(fraction)),
                     )
-                    .when(scrubbing, |bar| {
-                        bar.child(
-                            div()
-                                .absolute()
-                                .left(relative(fraction))
-                                .ml(px(-11.))
-                                .size(px(22.))
-                                .rounded_full()
-                                .bg(solid(self.look.accent))
-                                .border(px(3.))
-                                .border_color(solid(self.look.on_accent)),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .absolute()
+                            .left(relative(fraction))
+                            .ml(px(if scrubbing { -11. } else { -6. }))
+                            .size(px(if scrubbing { 22. } else { 12. }))
+                            .rounded_full()
+                            .bg(solid(self.look.accent)),
+                    ),
             )
             .child(
                 canvas(
@@ -870,20 +935,27 @@ impl Render for VideoApp {
                         .child(say("Open a file or stream with the archive button.")),
                 )
             })
-            .when(self.controls || !self.loaded, |root| root.child(self.top_bar(cx)))
+            .when(self.controls || !self.loaded, |root| {
+                root.child(self.top_bar(cx).opacity(self.controls_fade.value()))
+            })
             .when(self.show_open, |root| root.child(self.open_panel(cx)))
             .when(self.show_prefs, |root| root.child(self.preferences(cx)))
-            .when(self.loaded && self.controls, |root| root.child(self.bottom_controls(cx)))
-            .when_some(self.seek_feedback.map(|(delta, _)| delta), |root, delta| {
+            .when(self.loaded && self.controls_fade.value() > 0.01, |root| {
+                root.child(self.bottom_controls(cx).opacity(self.controls_fade.value()))
+            })
+            .when_some(self.seek_feedback.map(|(delta, at)| (delta, at)), |root, (delta, at)| {
+                let elapsed = at.elapsed().as_secs_f32();
+                let alpha = (elapsed / 0.08).min(1.0).min(((0.7 - elapsed) / 0.15).clamp(0.0, 1.0));
                 root.child(
                     div()
+                        .opacity(alpha)
                         .absolute()
                         .top_0()
                         .bottom_0()
                         .flex()
                         .items_center()
-                        .when(delta < 0.0, |layer| layer.left_0().pl(px(96.)))
-                        .when(delta > 0.0, |layer| layer.right_0().pr(px(96.)))
+                        .when(delta < 0.0, |layer| layer.left_0().pl(px(160.)))
+                        .when(delta > 0.0, |layer| layer.right_0().pr(px(160.)))
                         .child(
                             div()
                                 .h(px(72.))
