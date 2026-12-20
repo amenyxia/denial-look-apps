@@ -1,0 +1,24 @@
+# Maintainer: coffeecode3d
+# Prebuilt package; build with ../build-repo.sh after `cargo build --release`.
+pkgname=files-gpui
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="File manager for local folders, network shares and the trash"
+arch=('aarch64')
+url="https://github.com/coffeecode3d/denial-look-apps"
+license=('GPL-3.0-or-later')
+depends=('glib2' 'libxkbcommon' 'gcc-libs')
+source=()
+
+package() {
+  install -Dm755 "$startdir/files-gpui" "$pkgdir/usr/lib/files/files-gpui"
+  install -Dm644 "$startdir/io.github.coffeecode3d.Files.desktop" \
+    "$pkgdir/usr/share/applications/io.github.coffeecode3d.Files.desktop"
+  install -Dm644 "$startdir/io.github.coffeecode3d.Files.png" \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/io.github.coffeecode3d.Files.png"
+  install -Dm644 "$startdir/files.portal" \
+    "$pkgdir/usr/share/xdg-desktop-portal/portals/files.portal"
+  install -Dm644 "$startdir/org.freedesktop.impl.portal.desktop.files.service" \
+    "$pkgdir/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.files.service"
+  install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,0 +1,20 @@
+# Maintainer: coffeecode3d
+# Prebuilt package; build with ../build-repo.sh after `cargo build --release`.
+pkgname=audio-share-gpui
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="Listen to audio streamed from an Audio Share server, with Denial's look"
+arch=('aarch64')
+url="https://github.com/coffeecode3d/denial-look-apps"
+license=('Apache-2.0')
+depends=('alsa-lib' 'libxkbcommon' 'gcc-libs')
+source=()
+
+package() {
+  install -Dm755 "$startdir/audio-share-gpui" "$pkgdir/usr/lib/audio-share/audio-share-gpui"
+  install -Dm644 "$startdir/io.github.mkckr0.AudioShare.desktop" \
+    "$pkgdir/usr/share/applications/io.github.mkckr0.AudioShare.desktop"
+  install -Dm644 "$startdir/io.github.mkckr0.AudioShare.png" \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/io.github.mkckr0.AudioShare.png"
+  install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

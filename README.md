@@ -6,13 +6,61 @@ Apps for Linux phones drawn with Denial's own UI toolkit -
 so they share the shell's mobile materials: islands, glass groups, chips and
 the same icons, motion and typography.
 
-| App | What it does |
-| --- | --- |
-| [`audio-share`](apps/audio-share) | Client for [Audio Share](https://github.com/mkckr0/audio-share): listens to a server's audio over the network, with MPRIS so Denial's media card and lock screen control it. |
-| [`clockwork`](apps/clockwork) | Clocks, alarms with a background daemon, timer and stopwatch. |
-| [`files`](apps/files) | File manager for local folders, network shares and the trash, with thumbnails and a destination picker. |
-| [`gallery`](apps/gallery) | Photo gallery for the pictures in `~/Pictures`: albums, favorites, and a full-screen viewer with pinch zoom and swipes between photos. |
-| [`video-player`](apps/video-player) | Video player with a libmpv backend and a GPUI frontend: local files and network URLs, touch controls, scrubbing and preferences. |
+| App | Icon | What it does |
+| --- | --- | --- |
+| [`audio-share`](apps/audio-share) | <img src="docs/icons/audio-share.png" width="48" alt="Audio Share icon"> | Client for [Audio Share](https://github.com/mkckr0/audio-share): listens to a server's audio over the network, with MPRIS so Denial's media card and lock screen control it. |
+| [`clockwork`](apps/clockwork) | <img src="docs/icons/clockwork.png" width="48" alt="Clockwork icon"> | Clocks, alarms with a background daemon, timer and stopwatch. |
+| [`files`](apps/files) | <img src="docs/icons/files.png" width="48" alt="Files icon"> | File manager for local folders, network shares and the trash, with thumbnails and a destination picker. |
+| [`gallery`](apps/gallery) | <img src="docs/icons/gallery.png" width="48" alt="Gallery icon"> | Photo gallery for the pictures in `~/Pictures`: albums, favorites, a full-screen viewer with pinch zoom and swipes, and a built-in editor with marker, pen, shapes, crop, rotate and copies. |
+| [`video-player`](apps/video-player) | <img src="docs/icons/video.png" width="48" alt="Video icon"> | Video player with a libmpv backend and a GPUI frontend: local files and network URLs, touch controls, scrubbing and preferences. |
+
+## Screenshots
+
+| Launcher | Audio Share | Clockwork |
+| --- | --- | --- |
+| <img src="docs/screenshots/launcher.png" width="220" alt="Launcher icons"> | <img src="docs/screenshots/audio-share.png" width="220" alt="Audio Share"> | <img src="docs/screenshots/clockwork.png" width="220" alt="Clockwork"> |
+
+| Files | Gallery | Gallery editor |
+| --- | --- | --- |
+| <img src="docs/screenshots/files.png" width="220" alt="Files"> | <img src="docs/screenshots/gallery.png" width="220" alt="Gallery"> | <img src="docs/screenshots/gallery-editor.png" width="220" alt="Gallery editor"> |
+
+| Video |
+| --- |
+| <img src="docs/screenshots/video.png" width="220" alt="Video"> |
+
+## Install on Arch Linux ARM
+
+Prebuilt aarch64 packages for the phones are published as a pacman
+repository at `https://coffeecode3d.github.io/denial-look-apps/$arch`.
+
+Add it to `/etc/pacman.conf`:
+
+```ini
+[denial-look]
+Server = https://coffeecode3d.github.io/denial-look-apps/$arch
+SigLevel = Optional TrustAll
+```
+
+Then install the collection or any individual app:
+
+```sh
+sudo pacman -Syu denial-look-apps
+# or: audio-share-gpui, clockwork, files-gpui, gallery-gpui, video-player-gpui
+```
+
+If an app was previously installed by hand, its old unowned files are in the
+way once; pass `--overwrite` on the first repository install:
+
+```sh
+sudo pacman -Syu --overwrite '/usr/lib/*' \
+  --overwrite '/usr/share/applications/io.github.*' \
+  --overwrite '/usr/share/icons/hicolor/512x512/apps/io.github.*' \
+  denial-look-apps
+```
+
+The packages are built from the workspace binaries with
+`packaging/arch/build-repo.sh` (see `packaging/arch/`); the `gh-pages` branch
+holds the published repository.
 
 ## Building
 

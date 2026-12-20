@@ -22,14 +22,14 @@ materials.
 ## Installing
 
 The desktop entry and icon go under `/usr/share/applications` and
-`/usr/share/icons/hicolor/scalable/apps`:
+`/usr/share/icons/hicolor/512x512/apps`:
 
 ```sh
 install -Dm755 target/release/files-gpui /usr/lib/files/files-gpui
 install -Dm644 packaging/io.github.coffeecode3d.Files.desktop \
   /usr/share/applications/io.github.coffeecode3d.Files.desktop
-install -Dm644 packaging/io.github.coffeecode3d.Files.svg \
-  /usr/share/icons/hicolor/scalable/apps/io.github.coffeecode3d.Files.svg
+install -Dm644 packaging/io.github.coffeecode3d.Files.png \
+  /usr/share/icons/hicolor/512x512/apps/io.github.coffeecode3d.Files.png
 ```
 
 For the system file picker, install its portal descriptor and D-Bus

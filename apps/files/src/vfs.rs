@@ -378,8 +378,10 @@ fn list_path(path: &Path) -> Result<Vec<Entry>, String> {
 
 fn list_remote(uri: &str) -> Result<Vec<Entry>, String> {
     const ATTRS: &str = "standard::type,standard::size,standard::content-type,time::modified,standard::is-hidden,standard::is-symlink";
+    // `--hidden` keeps dotfiles and files with the hidden attribute in the
+    // listing; whether they show is the app's toggle to decide.
     let out = Command::new("gio")
-        .args(["list", "-u", "-a", ATTRS, uri])
+        .args(["list", "--hidden", "-u", "-a", ATTRS, uri])
         .stdin(Stdio::null())
         .output()
         .map_err(|error| format!("gio: {error}"))?;

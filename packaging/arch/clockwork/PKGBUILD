@@ -1,0 +1,24 @@
+# Maintainer: coffeecode3d
+# Prebuilt package; build with ../build-repo.sh after `cargo build --release`.
+pkgname=clockwork
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="Alarms, world clocks, a timer and a stopwatch, with Denial's look"
+arch=('aarch64')
+url="https://github.com/coffeecode3d/denial-look-apps"
+license=('GPL-3.0-or-later')
+depends=('libxkbcommon' 'gcc-libs')
+source=()
+
+package() {
+  install -Dm755 "$startdir/clockwork" "$pkgdir/usr/lib/clockwork/clockwork"
+  install -Dm644 "$startdir/io.github.coffeecode3d.Clockwork.desktop" \
+    "$pkgdir/usr/share/applications/io.github.coffeecode3d.Clockwork.desktop"
+  install -Dm644 "$startdir/io.github.coffeecode3d.Clockwork.png" \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/io.github.coffeecode3d.Clockwork.png"
+  install -Dm644 "$startdir/clockwork-alarmd.service" \
+    "$pkgdir/usr/lib/systemd/user/clockwork-alarmd.service"
+  install -Dm644 "$startdir/io.github.coffeecode3d.Clockwork.service" \
+    "$pkgdir/usr/share/dbus-1/services/io.github.coffeecode3d.Clockwork.service"
+  install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

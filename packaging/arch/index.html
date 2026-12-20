@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Denial Look Apps</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 0 20px 64px;
+    background: #22211F; color: #F2F1EF;
+    font: 16px/1.55 system-ui, -apple-system, "Noto Sans", sans-serif;
+  }
+  main { max-width: 860px; margin: 0 auto; }
+  header { padding: 48px 0 24px; }
+  h1 { margin: 0 0 8px; font-size: 32px; letter-spacing: -.02em; }
+  p.lead { margin: 0; color: #BBB9B5; }
+  h2 { margin: 40px 0 12px; font-size: 20px; }
+  a { color: #D0BCFF; }
+  .icons {
+    display: flex; flex-wrap: wrap; gap: 22px; margin: 18px 0 4px;
+  }
+  .icons figure { margin: 0; width: 112px; text-align: center; }
+  .icons img { width: 104px; height: 104px; display: block; margin: 0 auto 8px; border-radius: 22px; }
+  .icons figcaption { font-size: 13px; color: #BBB9B5; }
+  pre {
+    background: #2C2B29; border: 1px solid rgba(242,241,239,.12);
+    border-radius: 12px; padding: 14px 16px; overflow-x: auto;
+    font: 13px/1.5 ui-monospace, "JetBrains Mono", monospace;
+  }
+  code { font-family: ui-monospace, "JetBrains Mono", monospace; }
+  .shots {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 18px; margin-top: 16px;
+  }
+  .shots figure {
+    margin: 0; background: #2C2B29; border: 1px solid rgba(242,241,239,.12);
+    border-radius: 16px; padding: 10px;
+  }
+  .shots img {
+    width: 100%; height: auto; display: block; border-radius: 10px;
+    background: #111;
+  }
+  .shots figcaption { margin-top: 8px; font-size: 14px; }
+  .shots figcaption span { color: #BBB9B5; }
+  footer { margin-top: 48px; color: #BBB9B5; font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Denial Look Apps</h1>
+    <p class="lead">Linux phone apps drawn with GPUI and Denial's own materials: islands, glass groups, chips, motion and typography.</p>
+  </header>
+
+  <section>
+    <h2>Apps</h2>
+    <div class="icons">
+      <figure><img src="icons/audio-share.png" alt="Audio Share icon"><figcaption>Audio Share</figcaption></figure>
+      <figure><img src="icons/clockwork.png" alt="Clockwork icon"><figcaption>Clockwork</figcaption></figure>
+      <figure><img src="icons/files.png" alt="Files icon"><figcaption>Files</figcaption></figure>
+      <figure><img src="icons/gallery.png" alt="Gallery icon"><figcaption>Gallery</figcaption></figure>
+      <figure><img src="icons/video.png" alt="Video icon"><figcaption>Video</figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>Install (Arch Linux ARM)</h2>
+    <p>Add the pacman repository to <code>/etc/pacman.conf</code>:</p>
+    <pre>[denial-look]
+Server = https://coffeecode3d.github.io/denial-look-apps/$arch
+SigLevel = Optional TrustAll</pre>
+    <p>Then install everything, or any single app:</p>
+    <pre>sudo pacman -Syu denial-look-apps
+# or: sudo pacman -S audio-share-gpui clockwork files-gpui gallery-gpui video-player-gpui</pre>
+    <p>If an app was previously installed by hand, overwrite its old unowned files once:</p>
+    <pre>sudo pacman -Syu --overwrite '/usr/lib/*' --overwrite '/usr/share/applications/io.github.*' --overwrite '/usr/share/icons/hicolor/512x512/apps/io.github.*' denial-look-apps</pre>
+  </section>
+
+  <section>
+    <h2>Screenshots</h2>
+    <div class="shots">
+      <figure><img src="screenshots/launcher.png" alt="Denial home screen with the app icons"><figcaption>Launcher <span>· icons</span></figcaption></figure>
+      <figure><img src="screenshots/audio-share.png" alt="Audio Share"><figcaption>Audio Share</figcaption></figure>
+      <figure><img src="screenshots/clockwork.png" alt="Clockwork"><figcaption>Clockwork</figcaption></figure>
+      <figure><img src="screenshots/files.png" alt="Files"><figcaption>Files</figcaption></figure>
+      <figure><img src="screenshots/gallery.png" alt="Gallery"><figcaption>Gallery</figcaption></figure>
+      <figure><img src="screenshots/gallery-editor.png" alt="Gallery editor"><figcaption>Gallery <span>· editor</span></figcaption></figure>
+      <figure><img src="screenshots/video.png" alt="Video"><figcaption>Video</figcaption></figure>
+    </div>
+  </section>
+
+  <footer>
+    <a href="https://github.com/coffeecode3d/denial-look-apps">Source on GitHub</a>
+    · Built with <a href="https://github.com/denialwm/denial-apps">Denial's toolkit</a>
+  </footer>
+</main>
+</body>
+</html>

@@ -35,7 +35,7 @@ cargo build --release -p video-player-gpui
 ```sh
 install -Dm755 target/release/video-player-gpui /usr/lib/video/video-player-gpui
 install -Dm644 packaging/io.github.coffeecode3d.Video.desktop /usr/share/applications/
-install -Dm644 packaging/io.github.coffeecode3d.Video.svg /usr/share/icons/hicolor/scalable/apps/
+install -Dm644 packaging/io.github.coffeecode3d.Video.png /usr/share/icons/hicolor/512x512/apps/
 update-desktop-database /usr/share/applications
 gtk-update-icon-cache -f /usr/share/icons/hicolor
 ```

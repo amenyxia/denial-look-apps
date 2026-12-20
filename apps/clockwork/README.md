@@ -62,8 +62,8 @@ cargo test
 install -Dm755 target/release/clockwork /usr/lib/clockwork/clockwork
 install -Dm644 packaging/io.github.coffeecode3d.Clockwork.desktop \
     /usr/share/applications/io.github.coffeecode3d.Clockwork.desktop
-install -Dm644 packaging/io.github.coffeecode3d.Clockwork.svg \
-    /usr/share/icons/hicolor/scalable/apps/io.github.coffeecode3d.Clockwork.svg
+install -Dm644 packaging/io.github.coffeecode3d.Clockwork.png \
+    /usr/share/icons/hicolor/512x512/apps/io.github.coffeecode3d.Clockwork.png
 install -Dm644 packaging/clockwork-alarmd.service /usr/lib/systemd/user/clockwork-alarmd.service
 install -Dm644 packaging/io.github.coffeecode3d.Clockwork.service \
     /usr/share/dbus-1/services/io.github.coffeecode3d.Clockwork.service

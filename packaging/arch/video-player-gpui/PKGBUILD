@@ -1,0 +1,19 @@
+# Maintainer: coffeecode3d
+# Prebuilt package; build with ../build-repo.sh after `cargo build --release`.
+pkgname=video-player-gpui
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="Touch video player for local and network videos, with GPU rendering"
+arch=('aarch64')
+url="https://github.com/coffeecode3d/denial-look-apps"
+license=('GPL-3.0-or-later')
+depends=('mpv' 'libxkbcommon' 'gcc-libs')
+source=()
+
+package() {
+  install -Dm755 "$startdir/video-player-gpui" "$pkgdir/usr/lib/video/video-player-gpui"
+  install -Dm644 "$startdir/io.github.coffeecode3d.Video.desktop" \
+    "$pkgdir/usr/share/applications/io.github.coffeecode3d.Video.desktop"
+  install -Dm644 "$startdir/io.github.coffeecode3d.Video.png" \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/io.github.coffeecode3d.Video.png"
+}

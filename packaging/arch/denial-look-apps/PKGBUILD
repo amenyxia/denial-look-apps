@@ -1,0 +1,15 @@
+# Maintainer: coffeecode3d
+# Meta package: installs every app in the Denial Look collection.
+pkgname=denial-look-apps
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="All Denial Look apps: Audio Share, Clockwork, Files, Gallery and Video"
+arch=('aarch64')
+url="https://github.com/coffeecode3d/denial-look-apps"
+license=('GPL-3.0-or-later')
+depends=('audio-share-gpui' 'clockwork' 'files-gpui' 'gallery-gpui' 'video-player-gpui')
+source=()
+
+package() {
+  install -Dm644 /dev/null "$pkgdir/usr/share/doc/$pkgname/README"
+}

@@ -38,8 +38,8 @@ yours are elsewhere.
 install -Dm755 target/release/audio-share-gpui /usr/lib/audio-share/audio-share-gpui
 install -Dm644 packaging/io.github.mkckr0.AudioShare.desktop \
     /usr/share/applications/io.github.mkckr0.AudioShare.desktop
-install -Dm644 packaging/io.github.mkckr0.AudioShare.svg \
-    /usr/share/icons/hicolor/scalable/apps/io.github.mkckr0.AudioShare.svg
+install -Dm644 packaging/io.github.mkckr0.AudioShare.png \
+    /usr/share/icons/hicolor/512x512/apps/io.github.mkckr0.AudioShare.png
 gtk-update-icon-cache -f /usr/share/icons/hicolor
 update-desktop-database /usr/share/applications
 ```
