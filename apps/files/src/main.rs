@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use config::{SavedMount, Settings, SortKey, ViewMode};
 use denial_look::mobile::{CONTENT_EDGE, GESTURE_INSET, GROUP_HEIGHT, ISLAND_GAP, TOUCH};
-use denial_look::{INSET, Look, Tween, motion};
+use denial_look::{INSET, Look, Spring, Tween, ease_out_cubic, motion, springs};
 use denial_look_gpui::input::{Submitted, TextInput};
 use denial_look_gpui::{
     Icon, Item, Segment, backing, control_fill, glass_group, glass_island, grid_row, grid_rows,
@@ -169,6 +169,9 @@ pub struct FilesApp {
     suppressed: Option<String>,
     /// Where each row was painted this frame, to know what a touch is on.
     row_bounds: Rc<RefCell<HashMap<String, Bounds<gpui::Pixels>>>>,
+    /// Select mode arriving or leaving, for its little rise.
+    select_spring: Spring,
+    selection_shown: bool,
 
     sheet: Option<Sheet>,
     overlay: Option<Tween>,
@@ -205,6 +208,7 @@ impl FilesApp {
             .or_else(|| settings.last_location.as_deref().map(Location::from_arg))
             .unwrap_or_else(|| Location::Path(vfs::home().unwrap_or_else(|| PathBuf::from("/"))));
 
+        let select_spring = look.spring(springs::SNAPPY, 0.0);
         let mut view = Self {
             look,
             font,
@@ -231,6 +235,8 @@ impl FilesApp {
             press: None,
             suppressed: None,
             row_bounds: Rc::new(RefCell::new(HashMap::new())),
+            select_spring,
+            selection_shown: false,
             sheet: None,
             overlay: None,
             closing: None,
@@ -278,7 +284,14 @@ impl FilesApp {
     }
 
     fn bottom_height(&self) -> f32 {
-        self.us(40.0) + 16.0
+        let normal = self.us(40.0) + 16.0;
+        let selecting = self.us(40.0) * 2.0 + self.us(8.0) + 16.0;
+        normal + (selecting - normal) * self.select_scale().clamp(0.0, 1.0)
+    }
+
+    /// Select mode's arrival: 0 when it is away, 1 once it settled.
+    fn select_scale(&self) -> f32 {
+        self.select_spring.value()
     }
 
     fn set_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
@@ -322,6 +335,8 @@ impl FilesApp {
         self.input = None;
         self.input_sub = None;
         self.share = None;
+        self.press = None;
+        self.suppressed = None;
         self.list = list_state(0);
         self.thumbs.clear();
         self.thumbs_tick += 1;
@@ -471,6 +486,7 @@ impl FilesApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.press = None;
         if self.suppressed.as_deref() == Some(entry.uri.as_str()) {
             self.suppressed = None;
             return;
@@ -530,6 +546,7 @@ impl FilesApp {
                     .press
                     .as_ref()
                     .is_some_and(|(pressed, _)| *pressed == uri)
+                    && this.visible.iter().any(|entry| entry.uri == uri)
                 {
                     this.press = None;
                     this.suppressed = Some(uri.clone());
@@ -562,7 +579,9 @@ impl FilesApp {
         self.press
             .as_ref()
             .filter(|(uri, _)| uri == &entry.uri)
-            .map(|(_, started)| (started.elapsed().as_secs_f32() / 0.5).clamp(0.0, 1.0))
+            .map(|(_, started)| {
+                ease_out_cubic((started.elapsed().as_secs_f32() / 0.65).clamp(0.0, 1.0))
+            })
             .unwrap_or(0.0)
     }
 
@@ -573,6 +592,7 @@ impl FilesApp {
             |_, _, _| {},
             move |_, _, window, _| {
                 let scroll_view = view.clone();
+                let lifted = view.clone();
                 window.on_mouse_event(move |event: &TouchDragEvent, phase, _, cx| {
                     if phase != DispatchPhase::Bubble {
                         return;
@@ -587,6 +607,13 @@ impl FilesApp {
                 window.on_mouse_event(move |_: &gpui::ScrollEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble {
                         let _ = scroll_view.update(cx, |this, _| this.press = None);
+                    }
+                });
+                // And a finger lifting always ends it, even if the touch's own
+                // end went to a view that has since been rebuilt.
+                window.on_mouse_event(move |_: &gpui::MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ = lifted.update(cx, |this, _| this.press = None);
                     }
                 });
             },
@@ -1619,9 +1646,11 @@ impl FilesApp {
     }
 
     fn checkbox(&self, on: bool) -> Div {
+        let scale = motion::APPEAR_FROM
+            + (1.0 - motion::APPEAR_FROM) * self.select_scale().clamp(0.0, 1.15);
         div()
             .flex_none()
-            .size(self.u(22.0))
+            .size(self.u(22.0) * scale)
             .rounded_full()
             .flex()
             .items_center()
@@ -1631,7 +1660,11 @@ impl FilesApp {
                 check.border(px(1.5)).border_color(self.secondary())
             })
             .when(on, |check| {
-                check.child(icon(Icon::Read, self.u(14.0), solid(self.look.on_accent)))
+                check.child(icon(
+                    Icon::Read,
+                    self.u(14.0) * scale,
+                    solid(self.look.on_accent),
+                ))
             })
     }
 
@@ -1654,7 +1687,10 @@ impl FilesApp {
             .gap(self.u(12.))
             .cursor_pointer()
             .when(selected, |row| {
-                row.bg(denial_look_gpui::color(self.look.accent, 0.16))
+                row.bg(denial_look_gpui::color(
+                    self.look.accent,
+                    0.16 * self.select_scale(),
+                ))
             })
             .on_click(
                 cx.listener(move |this, event, window, cx| this.tap(&for_tap, event, window, cx)),
@@ -2119,52 +2155,38 @@ impl FilesApp {
             )
     }
 
-    fn bottom_bar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let bar = glass_group(&self.look)
-            .id("bottom-bar")
-            .absolute()
-            .left(px(INSET))
-            .right(px(INSET))
-            .bottom(px(GESTURE_INSET + INSET + BAR_LIFT))
-            .h(px(self.bottom_height()))
-            .p(px(8.))
+    /// The bars in their place above the gesture zone: the select one is
+    /// taller, so it rises from under the screen and the everyday one sinks
+    /// away on the same spring, the way Denial's own layers trade places.
+    fn bottom_bars(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let appear = self.select_scale().clamp(0.0, 1.0);
+        let mut bars = Vec::new();
+        if appear > 0.005 {
+            bars.push(self.selection_bar(cx, appear).into_any_element());
+        }
+        if appear < 0.995 {
+            bars.push(self.normal_bar(cx, appear).into_any_element());
+        }
+        bars
+    }
+
+    /// Where a bar's bottom sits, above the shell's gesture zone, lifted by
+    /// `rise`.
+    fn bar_bottom(&self, rise: f32) -> gpui::Pixels {
+        px(GESTURE_INSET + INSET + BAR_LIFT - rise)
+    }
+
+    fn selection_bar(&self, cx: &mut Context<Self>, appear: f32) -> Stateful<Div> {
+        let one = self.selection.len() == 1;
+        let rise = (1.0 - appear) * motion::BOTTOM_TRAVEL;
+        let actions = div()
+            .id("selection-actions")
             .flex()
             .items_center()
-            .gap(px(8.));
-        let selection = self.selection_mode();
-        let one = self.selection.len() == 1;
-        let bar = if self.pick.is_some() || selection {
-            bar.overflow_x_scroll()
-        } else {
-            bar
-        };
-        let bar = if self.pick.is_some() {
-            bar.child(
-                self.pill("pick-cancel", "Cancel", false, cx, |this, _, cx| {
-                    this.cancel_pick(cx)
-                }),
-            )
-            .child(self.pill("pick-up", "Up", false, cx, |this, _, cx| this.go_up(cx)))
-            .child(div().flex_1())
-            .child(
-                self.pill(
-                    "pick-go",
-                    if self
-                        .pick
-                        .as_ref()
-                        .is_some_and(|pick| pick.mode == PickMode::Move)
-                    {
-                        "Move here"
-                    } else {
-                        "Copy here"
-                    },
-                    true,
-                    cx,
-                    |this, _, cx| this.confirm_pick(cx),
-                ),
-            )
-        } else if selection {
-            bar.child(self.pill("sel-all", "All", false, cx, |this, _, cx| {
+            .gap(px(8.))
+            .overflow_x_scroll()
+            .overflow_hidden()
+            .child(self.pill("sel-all", "All", false, cx, |this, _, cx| {
                 this.selection = this.visible.iter().map(|entry| entry.uri.clone()).collect();
                 this.selecting = true;
                 cx.notify();
@@ -2200,43 +2222,107 @@ impl FilesApp {
                         this.restore_selected(cx)
                     }),
                 )
-            })
-            .child(div().flex_1())
-            .child(self.pill("sel-done", "Done", true, cx, |this, _, cx| {
-                this.clear_selection();
-                cx.notify();
-            }))
-        } else {
-            bar.child(self.pill("bar-up", "Up", false, cx, |this, _, cx| this.go_up(cx)))
-                .child(self.pill(
-                    "bar-view",
-                    match self.settings.view {
-                        ViewMode::List => "Grid",
-                        ViewMode::Grid => "List",
-                    },
-                    false,
-                    cx,
-                    |this, _, cx| this.toggle_view(cx),
-                ))
+            });
+        glass_group(&self.look)
+            .id("selection-bar")
+            .absolute()
+            .left(px(INSET))
+            .right(px(INSET))
+            .bottom(self.bar_bottom(rise))
+            .h(px(self.us(40.0) * 2.0 + self.us(8.0) + 16.0))
+            .p(px(8.))
+            .opacity(appear)
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(actions)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(self.u(12.0))
+                            .text_color(self.secondary())
+                            .child(format!("{} selected", self.selection.len())),
+                    )
+                    .child(self.pill("sel-done", "Done", true, cx, |this, _, cx| {
+                        this.clear_selection();
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn normal_bar(&self, cx: &mut Context<Self>, appear: f32) -> Stateful<Div> {
+        let sink = appear * 10.0;
+        let bar = glass_group(&self.look)
+            .id("bottom-bar")
+            .absolute()
+            .left(px(INSET))
+            .right(px(INSET))
+            .bottom(self.bar_bottom(-sink))
+            .h(px(self.us(40.0) + 16.0))
+            .p(px(8.))
+            .opacity(1.0 - appear)
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .overflow_x_scroll()
+            .overflow_hidden();
+        if self.pick.is_some() {
+            return bar
                 .child(
-                    self.pill("bar-sort", "Sort", false, cx, |this, window, cx| {
-                        this.open_sheet(Sheet::Sort, window, cx)
+                    self.pill("pick-cancel", "Cancel", false, cx, |this, _, cx| {
+                        this.cancel_pick(cx)
                     }),
                 )
-                .child(self.pill("bar-new", "New", false, cx, |this, window, cx| {
-                    this.open_sheet(Sheet::NewFolder, window, cx)
-                }))
-                .child(self.pill("bar-select", "Select", false, cx, |this, _, cx| {
-                    this.selecting = true;
-                    cx.notify();
-                }))
-                .when(self.clipboard.is_some(), |bar| {
-                    bar.child(
-                        self.pill("bar-paste", "Paste", true, cx, |this, _, cx| this.paste(cx)),
-                    )
-                })
-        };
-        bar
+                .child(self.pill("pick-up", "Up", false, cx, |this, _, cx| this.go_up(cx)))
+                .child(div().flex_1())
+                .child(
+                    self.pill(
+                        "pick-go",
+                        if self
+                            .pick
+                            .as_ref()
+                            .is_some_and(|pick| pick.mode == PickMode::Move)
+                        {
+                            "Move here"
+                        } else {
+                            "Copy here"
+                        },
+                        true,
+                        cx,
+                        |this, _, cx| this.confirm_pick(cx),
+                    ),
+                );
+        }
+        bar.child(self.pill("bar-up", "Up", false, cx, |this, _, cx| this.go_up(cx)))
+            .child(self.pill(
+                "bar-view",
+                match self.settings.view {
+                    ViewMode::List => "Grid",
+                    ViewMode::Grid => "List",
+                },
+                false,
+                cx,
+                |this, _, cx| this.toggle_view(cx),
+            ))
+            .child(
+                self.pill("bar-sort", "Sort", false, cx, |this, window, cx| {
+                    this.open_sheet(Sheet::Sort, window, cx)
+                }),
+            )
+            .child(self.pill("bar-new", "New", false, cx, |this, window, cx| {
+                this.open_sheet(Sheet::NewFolder, window, cx)
+            }))
+            .child(self.pill("bar-select", "Select", false, cx, |this, _, cx| {
+                this.selecting = true;
+                cx.notify();
+            }))
+            .when(self.clipboard.is_some(), |bar| {
+                bar.child(self.pill("bar-paste", "Paste", true, cx, |this, _, cx| this.paste(cx)))
+            })
     }
 
     // ------------------------------------------------------------ sheet bodies
@@ -3119,16 +3205,26 @@ impl Render for FilesApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
         self.settle_overlay(now);
+        let shown = self.selection_mode();
+        if shown != self.selection_shown {
+            self.selection_shown = shown;
+            self.select_spring
+                .set_target(if shown { 1.0 } else { 0.0 }, now);
+        }
+        self.select_spring.advance(now);
         denial_look_gpui::motion::drive(
             window,
-            self.overlay.is_some() || self.closing.is_some() || self.press.is_some(),
+            self.overlay.is_some()
+                || self.closing.is_some()
+                || self.press.is_some()
+                || !self.select_spring.at_rest(),
         );
         let content = self.content(window, cx);
         let top = self.top_bar(cx);
         let search = self.search_open.then(|| self.search_bar(cx));
-        let bottom = self.bottom_bar(cx);
+        let bars = self.bottom_bars(cx);
         let sheet = self.sheet_layer(cx);
-        div()
+        let mut root = div()
             .id("files-root")
             .size_full()
             .relative()
@@ -3140,9 +3236,11 @@ impl Render for FilesApp {
             .text_color(solid(self.look.palette.foreground))
             .child(content)
             .child(top)
-            .when_some(search, |root, search| root.child(search))
-            .child(bottom)
-            .when_some(sheet, |root, sheet| root.child(sheet))
+            .when_some(search, |root, search| root.child(search));
+        for bar in bars {
+            root = root.child(bar);
+        }
+        root.when_some(sheet, |root, sheet| root.child(sheet))
     }
 }
 
