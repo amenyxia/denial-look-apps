@@ -16,13 +16,14 @@ the same icons, motion and typography.
 ## Building
 
 The toolkit is not on crates.io, so GPUI comes from a sibling checkout with
-our small subsurface patch applied:
+our small patches applied:
 
 ```sh
 git clone https://github.com/coffeecode3d/denial-look-apps
 git clone https://github.com/denialwm/gpui gpui-ashare
 cd gpui-ashare
 git apply ../denial-look-apps/patches/gpui-subsurface.patch
+git apply ../denial-look-apps/patches/gpui-text-input-panel.patch
 cd ..
 
 cargo build --release -p audio-share-gpui
@@ -33,9 +34,12 @@ cargo build --release -p video-player-gpui
 
 `vendor/` carries the `denial-look` and `denial-look-gpui` libraries from
 [denial-apps](https://github.com/denialwm/denial-apps), pointed at the same
-GPUI checkout. The patch only *adds* API (it exposes the window's Wayland
-surface and lets an app create a subsurface), so a patched GPUI still works
-for every other GPUI app.
+GPUI checkout. The subsurface patch only *adds* API (it exposes the window's
+Wayland surface and lets an app create a subsurface), so a patched GPUI still
+works for every other GPUI app. The text-input panel patch binds
+text-input-v3 at version 2 and sends `show_input_panel`/`hide_input_panel`
+on request, which Denial's phone compositor needs before it raises the
+on-screen keyboard for a tapped text field.
 
 Rust 1.100 or newer, a Wayland session, `alsa-lib` (Audio Share links
 libasound) and `mpv` (Video links libmpv) are required. The workspace

@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.files
+Exec=/usr/lib/files/files-gpui --service

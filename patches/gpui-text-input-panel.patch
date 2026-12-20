@@ -1,0 +1,118 @@
+--- gpui/crates/gpui_platform_linux/src/linux/wayland/client.rs
++++ gpui-ashare/crates/gpui_platform_linux/src/linux/wayland/client.rs
+@@ -339,7 +339,9 @@
+             layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
+             kde_blur_manager: globals.bind(&qh, 1..=1, ()).ok(),
+             background_effects_manager: globals.bind(&qh, 1..=1, ()).ok(),
+-            text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
++            // Version 2 added show_input_panel/hide_input_panel, which is
++            // how a phone compositor learns to raise its on-screen keyboard.
++            text_input_manager: globals.bind(&qh, 1..=2, ()).ok(),
+             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
+             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
+             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
+@@ -461,6 +463,9 @@
+     registrations: Vec<RegistrationToken>,
+     pub common: Rc<RefCell<LinuxCommon>>,
+     ime_enabled: Option<bool>,
++    // Set when a user gesture asked for the input panel; the next enable
++    // sends show_input_panel so a focus that is still settling still opens it.
++    soft_keyboard_requested: bool,
+ }
+ 
+ struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
+@@ -778,6 +783,9 @@
+         // Enabling resets the content type, so it goes with every enable.
+         let (hint, purpose) = content_type(&configuration);
+         text_input.set_content_type(hint, purpose);
++        if state.soft_keyboard_requested && text_input.version() >= 2 {
++            text_input.show_input_panel();
++        }
+         text_input.commit();
+         state.last_ime_cursor_rectangle = cursor_rectangle;
+         state.text_input = Some(text_input);
+@@ -802,6 +810,7 @@
+         let client = self.get_client();
+         let mut state = client.borrow_mut();
+         state.ime_enabled = Some(false);
++        state.soft_keyboard_requested = false;
+         state.composing = false;
+         if let Some(text_input) = &state.text_input {
+             text_input.disable();
+@@ -809,6 +818,43 @@
+         }
+     }
+ 
++    /// Asks the compositor to raise its input panel for the focused text input.
++    ///
++    /// Denial does not open its keyboard just because text-input-v3 was enabled;
++    /// like GTK it waits for an explicit show_input_panel from a user gesture.
++    pub fn show_input_panel(&self) {
++        let client = self.get_client();
++        let mut state = client.borrow_mut();
++        state.soft_keyboard_requested = true;
++        if state.ime_enabled != Some(true) {
++            return;
++        }
++        let Some(text_input) = &state.text_input else {
++            return;
++        };
++        if text_input.version() >= 2 {
++            text_input.show_input_panel();
++            text_input.commit();
++        }
++    }
++
++    /// Asks the compositor to lower its input panel.
++    pub fn hide_input_panel(&self) {
++        let client = self.get_client();
++        let mut state = client.borrow_mut();
++        state.soft_keyboard_requested = false;
++        if state.ime_enabled != Some(true) {
++            return;
++        }
++        let Some(text_input) = &state.text_input else {
++            return;
++        };
++        if text_input.version() >= 2 {
++            text_input.hide_input_panel();
++            text_input.commit();
++        }
++    }
++
+     pub fn ime_enabled(&self) -> Option<bool> {
+         let client = self.get_client();
+         client.borrow().ime_enabled
+@@ -1207,6 +1253,7 @@
+             },
+             registrations: Vec::new(),
+             ime_enabled: None,
++            soft_keyboard_requested: false,
+         }));
+ 
+         // From here on, `Drop` removes whatever was registered if a later step fails.
+--- gpui/crates/gpui_platform_linux/src/linux/wayland/window.rs
++++ gpui-ashare/crates/gpui_platform_linux/src/linux/wayland/window.rs
+@@ -2578,6 +2578,22 @@
+         state.client.update_ime_position(bounds);
+     }
+ 
++    fn show_soft_keyboard(&self) {
++        let state = self.borrow();
++        if !state.active {
++            return;
++        }
++        state.client.show_input_panel();
++    }
++
++    fn hide_soft_keyboard(&self) {
++        let state = self.borrow();
++        if !state.active {
++            return;
++        }
++        state.client.hide_input_panel();
++    }
++
+     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
+         let mut state = self.borrow_mut();
+         state.text_input_configuration = configuration.clone();

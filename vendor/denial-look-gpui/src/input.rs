@@ -474,6 +474,9 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        // A tap is the user gesture Wayland compositors wait for before
+        // raising their on-screen keyboard, even when the field is focused.
+        window.request_virtual_keyboard();
         self.is_selecting = true;
         if event.modifiers.shift {
             self.select_to(self.index_for_mouse_position(event.position), cx);

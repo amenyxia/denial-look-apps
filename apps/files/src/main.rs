@@ -4,6 +4,7 @@
 mod config;
 mod icons;
 mod launcher;
+mod portal;
 mod thumbs;
 mod vfs;
 
@@ -80,6 +81,32 @@ struct Clipboard {
     cut: bool,
 }
 
+/// One combo box or check box the portal caller asked to show with the
+/// picker, and the option currently chosen.
+#[derive(Clone)]
+struct PortalChoice {
+    spec: portal::ChoiceSpec,
+    selected: String,
+}
+
+/// The picker state of a window answering one FileChooser portal request.
+struct PortalState {
+    kind: portal::Kind,
+    title: String,
+    options: portal::Options,
+    reply: portal::PickerReply,
+    /// Fires when the caller closes its portal request.
+    closed: async_channel::Receiver<()>,
+    /// Which entry in `options.filters` is active; `None` means the filter
+    /// is either unconditional or absent.
+    filter_index: Option<usize>,
+    /// The filter currently applied.
+    filter: Option<portal::Filter>,
+    choices: Vec<PortalChoice>,
+    /// The filename field shown by SaveFile.
+    name_input: Option<Entity<TextInput>>,
+}
+
 #[derive(Clone)]
 enum Sheet {
     Menu,
@@ -98,6 +125,7 @@ enum Sheet {
         permanent: bool,
     },
     Location,
+    PortalOptions,
 }
 
 impl Sheet {
@@ -113,6 +141,7 @@ impl Sheet {
             Sheet::OpenWith { .. } => "openwith-sheet",
             Sheet::ConfirmDelete { .. } => "delete-sheet",
             Sheet::Location => "location-sheet",
+            Sheet::PortalOptions => "portal-options-sheet",
         }
     }
 }
@@ -131,6 +160,16 @@ struct ShareForm {
 enum Glyph {
     App(AppIcon),
     Builtin(Icon),
+}
+
+/// What letting go after a hold does to the selection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoldMode {
+    Normal,
+    PortalFileSingle,
+    PortalFileMulti,
+    PortalDirectory,
+    Ignore,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -200,6 +239,7 @@ pub struct FilesApp {
     share: Option<ShareForm>,
 
     pick: Option<Pick>,
+    portal: Option<PortalState>,
     list: ListState,
     page_scroll: ScrollHandle,
     thumbs: HashMap<String, PathBuf>,
@@ -216,16 +256,128 @@ impl Focusable for FilesApp {
 
 impl FilesApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, initial: Option<String>) -> Self {
+        Self::build(window, cx, initial, None)
+    }
+
+    /// A window that answers one FileChooser portal request.
+    pub fn new_portal(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        request: portal::PortalRequest,
+    ) -> Self {
+        Self::build(window, cx, None, Some(request))
+    }
+
+    fn build(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        initial: Option<String>,
+        request: Option<portal::PortalRequest>,
+    ) -> Self {
         let look = Look::load();
         let font = gpui::font(look.font_family(&cx.text_system().all_font_names()));
         let (status_top, insets) =
             denial_look_gpui::under_status_bar(window, cx, |this: &mut Self| &mut this.status_top);
+        let mut subscriptions: Vec<Subscription> = insets.into_iter().collect();
         let settings = Settings::load();
-        let location = initial
-            .as_deref()
-            .map(Location::from_arg)
-            .or_else(|| settings.last_location.as_deref().map(Location::from_arg))
-            .unwrap_or_else(|| Location::Path(vfs::home().unwrap_or_else(|| PathBuf::from("/"))));
+        let scale = settings.scale.clamp(0.8, 1.4);
+        let mut portal_dir = None;
+        let portal = request.map(|request| {
+            let portal::PortalRequest {
+                kind,
+                title,
+                options,
+                reply,
+                closed,
+            } = request;
+            let mut filter_index = None;
+            let mut filter = None;
+            if !options.filters.is_empty() {
+                let wanted = options.current_filter.as_ref();
+                let exact = wanted.and_then(|current| {
+                    options
+                        .filters
+                        .iter()
+                        .position(|f| f.name == current.name && f.rules == current.rules)
+                });
+                let by_name = wanted.and_then(|current| {
+                    options
+                        .filters
+                        .iter()
+                        .position(|f| f.name == current.name)
+                });
+                let index = exact.or(by_name).unwrap_or(0);
+                filter_index = Some(index);
+                filter = options.filters.get(index).cloned();
+            } else if let Some(current) = &options.current_filter {
+                filter = Some(current.clone());
+            }
+            let mut choices = Vec::new();
+            for spec in &options.choices {
+                let selected = if spec.options.is_empty() {
+                    if spec.initial == "true" || spec.initial == "false" {
+                        spec.initial.clone()
+                    } else {
+                        "false".to_owned()
+                    }
+                } else if spec.options.iter().any(|(id, _)| id == &spec.initial) {
+                    spec.initial.clone()
+                } else {
+                    spec.options
+                        .first()
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_default()
+                };
+                choices.push(PortalChoice {
+                    spec: spec.clone(),
+                    selected,
+                });
+            }
+            let name_input = if kind == portal::Kind::SaveFile {
+                let input = cx.new(|cx| TextInput::new("File name", &look, 1, cx));
+                let text_size = 16.0 * scale;
+                input.update(cx, |input, cx| input.set_text_size(text_size, cx));
+                let name = portal_save_name(&options, filter.as_ref());
+                if !name.is_empty() {
+                    input.update(cx, |input, cx| input.set_text(name, cx));
+                }
+                let sub = cx.subscribe_in(
+                    &input,
+                    window,
+                    |this, _input, _: &Submitted, window, cx| {
+                        if this.portal.is_some() {
+                            this.confirm_portal(window, cx);
+                        }
+                    },
+                );
+                subscriptions.push(sub);
+                Some(input)
+            } else {
+                None
+            };
+            portal_dir = Some(portal_start_dir(&kind, &options));
+            PortalState {
+                kind,
+                title,
+                options,
+                reply,
+                closed,
+                filter_index,
+                filter,
+                choices,
+                name_input,
+            }
+        });
+
+        let location = if portal.is_some() {
+            Location::Path(portal_dir.unwrap_or_else(portal_home))
+        } else {
+            initial
+                .as_deref()
+                .map(Location::from_arg)
+                .or_else(|| settings.last_location.as_deref().map(Location::from_arg))
+                .unwrap_or_else(|| Location::Path(portal_home()))
+        };
 
         let select_spring = look.spring(springs::SNAPPY, 0.0);
         let page_spring = look.spring(springs::GENTLE, 1.0);
@@ -268,14 +420,46 @@ impl FilesApp {
             input_sub: None,
             share: None,
             pick: None,
+            portal,
             list: list_state(0),
             page_scroll: ScrollHandle::new(),
             thumbs: HashMap::new(),
             thumbs_tick: 0,
-            _subscriptions: insets.into_iter().collect(),
+            _subscriptions: subscriptions,
         };
         window.focus(&view.focus_handle, cx);
         view.navigate(location, false, cx);
+        if view
+            .portal
+            .as_ref()
+            .is_some_and(|portal| portal.name_input.is_some())
+        {
+            // Focusing while the window is still being built does not wake the
+            // on-screen keyboard on Wayland. Wait until the compositor says
+            // the window is active, then move focus into the name field.
+            let sub = cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.focus_portal_name(window, cx);
+                }
+            });
+            view._subscriptions.push(sub);
+            if window.is_window_active() {
+                view.focus_portal_name(window, cx);
+            }
+        }
+        if let Some(closed) = view.portal.as_ref().map(|portal| portal.closed.clone()) {
+            cx.spawn(async move |this, cx| {
+                // Either an explicit Request.Close() or the request object
+                // disappearing means the caller no longer wants a dialog.
+                let _ = closed.recv().await;
+                let _ = this.update_in(cx, |this, window, _| {
+                    if this.portal.is_some() {
+                        this.cancel_portal(window);
+                    }
+                });
+            })
+            .detach();
+        }
         view
     }
 
@@ -309,6 +493,9 @@ impl FilesApp {
 
     fn bottom_height(&self) -> f32 {
         let normal = self.us(40.0) + 16.0;
+        if self.portal.is_some() {
+            return normal;
+        }
         let selecting = self.us(40.0) * 2.0 + self.us(8.0) + 16.0;
         normal + (selecting - normal) * self.select_scale().clamp(0.0, 1.0)
     }
@@ -331,7 +518,22 @@ impl FilesApp {
     }
 
     fn selection_mode(&self) -> bool {
+        if let Some(portal) = &self.portal {
+            if portal.kind == portal::Kind::OpenFile && !portal.options.directory {
+                // In an open-file picker, files are already pickable: a tap
+                // toggles the circle instead of opening the file.
+                return true;
+            }
+        }
         self.selecting || !self.selection.is_empty()
+    }
+
+    /// Whether this window is picking files (as opposed to folders or a
+    /// save destination), where every file row shows its selector.
+    fn portal_file_select(&self) -> bool {
+        self.portal.as_ref().is_some_and(|portal| {
+            portal.kind == portal::Kind::OpenFile && !portal.options.directory
+        })
     }
 
     fn triple(&self) -> f32 {
@@ -376,11 +578,13 @@ impl FilesApp {
         self.list = list_state(0);
         self.thumbs.clear();
         self.thumbs_tick += 1;
-        self.settings.last_location = Some(match &self.location {
-            Location::Path(path) => path.display().to_string(),
-            other => other.display(),
-        });
-        self.settings.save();
+        if self.portal.is_none() {
+            self.settings.last_location = Some(match &self.location {
+                Location::Path(path) => path.display().to_string(),
+                other => other.display(),
+            });
+            self.settings.save();
+        }
         self.reload(cx);
     }
 
@@ -429,13 +633,29 @@ impl FilesApp {
 
     fn refresh_visible(&mut self) {
         let filter = self.filter.to_lowercase();
-        let mut visible: Vec<Entry> = self
-            .entries
-            .iter()
-            .filter(|entry| self.settings.show_hidden || !entry.hidden)
-            .filter(|entry| filter.is_empty() || entry.name.to_lowercase().contains(&filter))
-            .cloned()
-            .collect();
+        let mut visible: Vec<Entry> = {
+            let portal = self.portal.as_ref();
+            self.entries
+                .iter()
+                .filter(|entry| self.settings.show_hidden || !entry.hidden)
+                .filter(|entry| filter.is_empty() || entry.name.to_lowercase().contains(&filter))
+                .filter(|entry| match portal {
+                    Some(portal) => match portal.kind {
+                        portal::Kind::OpenFile if portal.options.directory => entry.is_dir,
+                        portal::Kind::SaveFiles => entry.is_dir,
+                        portal::Kind::OpenFile | portal::Kind::SaveFile => {
+                            entry.is_dir
+                                || portal
+                                    .filter
+                                    .as_ref()
+                                    .is_none_or(|filter| portal::matches_filter(entry, filter))
+                        }
+                    },
+                    None => true,
+                })
+                .cloned()
+                .collect()
+        };
         let sort = self.settings.sort;
         let ascending = self.settings.ascending;
         visible.sort_by(|a, b| {
@@ -451,6 +671,11 @@ impl FilesApp {
             if ascending { order } else { order.reverse() }
         });
         self.visible = visible;
+        if self.portal.is_some() {
+            let present: BTreeSet<String> =
+                self.entries.iter().map(|entry| entry.uri.clone()).collect();
+            self.selection.retain(|uri| present.contains(uri));
+        }
         let rows = match self.settings.view {
             ViewMode::List => self.visible.len(),
             ViewMode::Grid => grid_rows(self.visible.len(), self.columns()),
@@ -526,17 +751,105 @@ impl FilesApp {
         .detach();
     }
 
+    fn focus_portal_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self
+            .portal
+            .as_ref()
+            .and_then(|portal| portal.name_input.clone())
+        else {
+            return;
+        };
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        // The save dialog is a modal text prompt: open the keyboard with it.
+        // The first request goes out before the window is mapped, which the
+        // compositor ignores, so ask again once the first frame is up.
+        window.request_virtual_keyboard();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(input) = this
+                    .portal
+                    .as_ref()
+                    .and_then(|portal| portal.name_input.clone())
+                else {
+                    return;
+                };
+                let focused = input.read(cx).focus_handle(cx).is_focused(window);
+                if focused {
+                    window.request_virtual_keyboard();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn tap(
         &mut self,
         entry: &Entry,
         _event: &ClickEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.press = None;
         if self.suppressed.as_deref() == Some(entry.uri.as_str()) {
             self.suppressed = None;
             return;
+        }
+        if let Some((kind, directory, multiple)) = self
+            .portal
+            .as_ref()
+            .map(|portal| (portal.kind, portal.options.directory, portal.options.multiple))
+        {
+            match kind {
+                portal::Kind::OpenFile if !directory => {
+                    if entry.is_dir {
+                        self.navigate(Location::from_entry(entry), true, cx);
+                    } else if self.selection.contains(&entry.uri) {
+                        self.selection.remove(&entry.uri);
+                        cx.notify();
+                    } else {
+                        if !multiple {
+                            self.selection.clear();
+                        }
+                        self.selection.insert(entry.uri.clone());
+                        cx.notify();
+                    }
+                    return;
+                }
+                portal::Kind::OpenFile => {
+                    if self.selection_mode() {
+                        self.toggle_selected(entry);
+                        cx.notify();
+                    } else if entry.is_dir {
+                        self.navigate(Location::from_entry(entry), true, cx);
+                    }
+                    return;
+                }
+                portal::Kind::SaveFile => {
+                    if entry.is_dir {
+                        self.navigate(Location::from_entry(entry), true, cx);
+                    } else if let Some(input) =
+                        self.portal.as_ref().and_then(|portal| portal.name_input.clone())
+                    {
+                        let name = entry.name.clone();
+                        input.update(cx, |input, cx| input.set_text(name, cx));
+                        let handle = input.read(cx).focus_handle(cx);
+                        window.focus(&handle, cx);
+                        window.request_virtual_keyboard();
+                        cx.notify();
+                    }
+                    return;
+                }
+                portal::Kind::SaveFiles => {
+                    if entry.is_dir && !self.selection_mode() {
+                        self.navigate(Location::from_entry(entry), true, cx);
+                    }
+                    return;
+                }
+            }
         }
         if self.selection_mode() {
             self.toggle_selected(entry);
@@ -639,6 +952,36 @@ impl FilesApp {
             self.press = None;
             return;
         };
+        let Some(entry) = self.visible.iter().find(|entry| entry.uri == uri).cloned() else {
+            self.press = None;
+            return;
+        };
+        let mode = match &self.portal {
+            None => HoldMode::Normal,
+            Some(portal) => match portal.kind {
+                portal::Kind::OpenFile if !portal.options.directory => {
+                    if entry.is_dir {
+                        HoldMode::Ignore
+                    } else if portal.options.multiple {
+                        HoldMode::PortalFileMulti
+                    } else {
+                        HoldMode::PortalFileSingle
+                    }
+                }
+                portal::Kind::OpenFile => {
+                    if entry.is_dir {
+                        HoldMode::PortalDirectory
+                    } else {
+                        HoldMode::Ignore
+                    }
+                }
+                portal::Kind::SaveFile | portal::Kind::SaveFiles => HoldMode::Ignore,
+            },
+        };
+        if mode == HoldMode::Ignore {
+            self.press = None;
+            return;
+        }
         self.press = Some((uri.clone(), Instant::now()));
         self.suppressed = None;
         cx.spawn(async move |this, cx| {
@@ -654,8 +997,24 @@ impl FilesApp {
                 {
                     this.press = None;
                     this.suppressed = Some(uri.clone());
-                    this.selecting = true;
-                    this.selection.insert(uri);
+                    match mode {
+                        HoldMode::Normal => {
+                            this.selecting = true;
+                            this.selection.insert(uri);
+                        }
+                        HoldMode::PortalFileSingle => {
+                            this.selection.clear();
+                            this.selection.insert(uri);
+                        }
+                        HoldMode::PortalFileMulti => {
+                            this.selection.insert(uri);
+                        }
+                        HoldMode::PortalDirectory => {
+                            this.selecting = true;
+                            this.selection.insert(uri);
+                        }
+                        HoldMode::Ignore => {}
+                    }
                     cx.notify();
                 }
             })
@@ -758,6 +1117,21 @@ impl FilesApp {
     fn back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
         if self.sheet.is_some() {
             self.close_sheet(window, cx);
+        } else if self.portal.is_some() {
+            if self.search_open {
+                self.close_search(cx);
+            } else if !self.selection.is_empty()
+                || (!self.portal_file_select() && self.selecting)
+            {
+                self.clear_selection();
+                cx.notify();
+            } else if self.history_at > 0 {
+                self.history_at -= 1;
+                let location = self.history[self.history_at].clone();
+                self.navigate(location, false, cx);
+            } else {
+                self.cancel_portal(window);
+            }
         } else if self.pick.is_some() {
             self.cancel_pick(cx);
         } else if self.search_open {
@@ -792,6 +1166,7 @@ impl FilesApp {
         input.update(cx, |input, cx| input.set_text_size(text_size, cx));
         let handle = input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
+        window.request_virtual_keyboard();
         self.search = Some(input);
         self.search_open = true;
         self.search_tick += 1;
@@ -1107,6 +1482,7 @@ impl FilesApp {
                 }
                 let handle = address.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
+                window.request_virtual_keyboard();
                 self.share = Some(ShareForm {
                     kind: 0,
                     address,
@@ -1146,6 +1522,7 @@ impl FilesApp {
         }
         let handle = input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
+        window.request_virtual_keyboard();
         self.input_sub = Some(cx.subscribe_in(
             &input,
             window,
@@ -1781,7 +2158,7 @@ impl FilesApp {
 
     fn file_row(&self, entry: &Entry, cx: &mut Context<Self>) -> Stateful<Div> {
         let selected = self.selection.contains(&entry.uri);
-        let selecting = self.selection_mode();
+        let selecting = self.selection_mode() && !(entry.is_dir && self.portal_file_select());
         let progress = self.press_progress(entry);
         let for_tap = entry.clone();
         let press_fill = control_fill(&self.look);
@@ -1851,14 +2228,14 @@ impl FilesApp {
                     ),
             )
             .when(selecting, |row| row.child(self.checkbox(selected)))
-            .when(!selecting && entry.is_dir, |row| {
+            .when((!selecting || self.portal.is_some()) && entry.is_dir, |row| {
                 row.child(icon(Icon::Chevron, self.u(16.0), self.secondary()))
             })
     }
 
     fn grid_cell(&self, entry: &Entry, cx: &mut Context<Self>) -> Stateful<Div> {
         let selected = self.selection.contains(&entry.uri);
-        let selecting = self.selection_mode();
+        let selecting = self.selection_mode() && !(entry.is_dir && self.portal_file_select());
         let progress = self.press_progress(entry);
         let for_tap = entry.clone();
         let row_map = self.row_bounds.clone();
@@ -1945,6 +2322,16 @@ impl FilesApp {
     }
 
     fn empty_state(&self, cx: &mut Context<Self>) -> Div {
+        let portal_dirs_only = self.portal.as_ref().is_some_and(|portal| {
+            (portal.kind == portal::Kind::OpenFile && portal.options.directory)
+                || portal.kind == portal::Kind::SaveFiles
+        });
+        let portal_filtered = self.portal.as_ref().is_some_and(|portal| {
+            portal
+                .filter
+                .as_ref()
+                .is_some_and(|filter| !filter.rules.is_empty())
+        });
         let (title, detail, action) = if self.listing {
             ("Loading…", "Reading the folder".to_owned(), None)
         } else if let Some(error) = &self.error {
@@ -1954,6 +2341,24 @@ impl FilesApp {
                 "No matches",
                 format!("Nothing here is named “{}”.", self.filter),
                 None,
+            )
+        } else if portal_dirs_only {
+            (
+                "No folders here",
+                "Make a new folder to get started.".to_owned(),
+                Some("New folder"),
+            )
+        } else if portal_filtered {
+            (
+                "No matching files",
+                "Nothing here matches this file type.".to_owned(),
+                Some("New folder"),
+            )
+        } else if self.portal.is_some() {
+            (
+                "No files here",
+                "Choose another folder or make a new one.".to_owned(),
+                Some("New folder"),
             )
         } else {
             (
@@ -2006,6 +2411,7 @@ impl FilesApp {
 
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let top = self.triple()
+            + self.portal_extra_height()
             + if self.search_open {
                 self.us(48.0) + ISLAND_GAP
             } else {
@@ -2151,11 +2557,568 @@ impl FilesApp {
         page
     }
 
+    // ------------------------------------------------------------ portal picker
+
+    fn portal_name_height(&self) -> f32 {
+        if self
+            .portal
+            .as_ref()
+            .is_some_and(|portal| portal.kind == portal::Kind::SaveFile)
+        {
+            self.us(48.0) + ISLAND_GAP
+        } else {
+            0.0
+        }
+    }
+
+    fn portal_has_filters(&self) -> bool {
+        self.portal.as_ref().is_some_and(|portal| {
+            !portal.options.filters.is_empty() || portal.options.current_filter.is_some()
+        })
+    }
+
+    fn portal_filters_height(&self) -> f32 {
+        if self.portal_has_filters() {
+            self.us(48.0) + ISLAND_GAP
+        } else {
+            0.0
+        }
+    }
+
+    fn portal_extra_height(&self) -> f32 {
+        self.portal_name_height() + self.portal_filters_height()
+    }
+
+    fn portal_subtitle(&self) -> String {
+        let path = self.location.subtitle();
+        let Some(portal) = &self.portal else {
+            return path;
+        };
+        match portal.kind {
+            portal::Kind::OpenFile if portal.options.directory => {
+                let count = self.selection.len();
+                if count > 0 {
+                    format!("{count} folder{} selected · {path}", plural(count))
+                } else {
+                    path
+                }
+            }
+            portal::Kind::OpenFile => {
+                let count = self.selection.len();
+                if count > 0 {
+                    format!("{count} file{} selected · {path}", plural(count))
+                } else {
+                    path
+                }
+            }
+            portal::Kind::SaveFile => format!("Save in {path}"),
+            portal::Kind::SaveFiles => {
+                let count = portal.options.files.len();
+                if count > 0 {
+                    format!("{count} file{} · {path}", plural(count))
+                } else {
+                    format!("Save in {path}")
+                }
+            }
+        }
+    }
+
+    fn portal_accept_label(&self) -> String {
+        let Some(portal) = &self.portal else {
+            return "Open".to_owned();
+        };
+        if let Some(label) = &portal.options.accept_label {
+            let clean = label.replace('_', "");
+            let clean = clean.trim();
+            if !clean.is_empty() {
+                return clean.to_owned();
+            }
+        }
+        match portal.kind {
+            portal::Kind::OpenFile if portal.options.directory => "Select folder".to_owned(),
+            portal::Kind::OpenFile => "Open".to_owned(),
+            portal::Kind::SaveFile => "Save".to_owned(),
+            portal::Kind::SaveFiles => "Save here".to_owned(),
+        }
+    }
+
+    /// The filename field and filter chips that sit under the top bar.
+    fn portal_header_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(portal) = self.portal.as_ref() else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        let mut offset = self.triple();
+        if portal.kind == portal::Kind::SaveFile
+            && let Some(input) = portal.name_input.clone()
+        {
+            rows.push(
+                div()
+                    .id("portal-name-row")
+                    .absolute()
+                    .top(px(offset))
+                    .left(px(INSET))
+                    .right(px(INSET))
+                    .h(px(self.us(48.0)))
+                    .child(
+                        glass_island(&self.look)
+                            .size_full()
+                            .px(px(12.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(self.u(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(self.secondary())
+                                    .child(say("Name")),
+                            )
+                            .child(div().flex_1().min_w_0().child(input)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        offset += self.portal_name_height();
+        if self.portal_has_filters() {
+            let mut strip = div()
+                .id("portal-filters")
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .overflow_x_scroll()
+                .overflow_hidden();
+            if !portal.options.filters.is_empty() {
+                let chips: Vec<(usize, String, bool)> = portal
+                    .options
+                    .filters
+                    .iter()
+                    .enumerate()
+                    .map(|(index, filter)| {
+                        let label = if filter.name.trim().is_empty() {
+                            "Files".to_owned()
+                        } else {
+                            filter.name.clone()
+                        };
+                        (index, label, portal.filter_index == Some(index))
+                    })
+                    .collect();
+                for (index, label, selected) in chips {
+                    strip = strip.child(self.chip_button(
+                        format!("portal-filter:{index}"),
+                        label,
+                        selected,
+                        cx,
+                        move |this, cx| this.set_portal_filter(index, cx),
+                    ));
+                }
+            } else if let Some(filter) = &portal.options.current_filter {
+                let label = if filter.name.trim().is_empty() {
+                    "Files".to_owned()
+                } else {
+                    filter.name.clone()
+                };
+                strip = strip.child(self.chip_button(
+                    "portal-filter:only",
+                    label,
+                    true,
+                    cx,
+                    |_, _| {},
+                ));
+            }
+            rows.push(
+                div()
+                    .id("portal-filters-row")
+                    .absolute()
+                    .top(px(offset))
+                    .left(px(INSET))
+                    .right(px(INSET))
+                    .h(px(self.us(48.0)))
+                    .child(
+                        glass_island(&self.look)
+                            .size_full()
+                            .px(px(6.0))
+                            .flex()
+                            .items_center()
+                            .child(strip),
+                    )
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    fn set_portal_filter(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(portal) = &mut self.portal
+            && let Some(filter) = portal.options.filters.get(index).cloned()
+        {
+            portal.filter_index = Some(index);
+            portal.filter = Some(filter);
+        }
+        self.refresh_visible();
+        cx.notify();
+    }
+
+    fn set_portal_choice(&mut self, index: usize, value: String, cx: &mut Context<Self>) {
+        if let Some(portal) = &mut self.portal
+            && let Some(choice) = portal.choices.get_mut(index)
+        {
+            choice.selected = value;
+        }
+        cx.notify();
+    }
+
+    fn portal_options_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(portal) = self.portal.as_ref() else {
+            return div().into_any_element();
+        };
+        let mut column = div()
+            .id("portal-options")
+            .flex()
+            .flex_col()
+            .gap(px(12.0));
+        if self.portal_has_filters() && !portal.options.filters.is_empty() {
+            let mut row = div().flex().flex_wrap().gap(px(8.0));
+            let filters: Vec<(usize, String, bool)> = portal
+                .options
+                .filters
+                .iter()
+                .enumerate()
+                .map(|(index, filter)| {
+                    let label = if filter.name.trim().is_empty() {
+                        "Files".to_owned()
+                    } else {
+                        filter.name.clone()
+                    };
+                    (index, label, portal.filter_index == Some(index))
+                })
+                .collect();
+            for (index, label, selected) in filters {
+                row = row.child(self.chip_button(
+                    format!("portal-opt-filter:{index}"),
+                    label,
+                    selected,
+                    cx,
+                    move |this, cx| this.set_portal_filter(index, cx),
+                ));
+            }
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(self.caption("File type"))
+                    .child(row),
+            );
+        }
+        let choice_rows: Vec<(usize, String, String, bool, Vec<(String, String)>)> = portal
+            .choices
+            .iter()
+            .enumerate()
+            .map(|(index, choice)| {
+                let label = if choice.spec.label.trim().is_empty() {
+                    choice.spec.id.clone()
+                } else {
+                    choice.spec.label.clone()
+                };
+                (
+                    index,
+                    label,
+                    choice.selected.clone(),
+                    choice.spec.options.is_empty(),
+                    choice.spec.options.clone(),
+                )
+            })
+            .collect();
+        for (index, label, current, is_bool, options) in choice_rows {
+            if is_bool {
+                let on = current == "true";
+                let next = if on { "false" } else { "true" };
+                column = column.child(
+                    div()
+                        .id(format!("portal-choice-toggle:{index}"))
+                        .min_h(self.u(TOUCH))
+                        .px(self.u(4.0))
+                        .flex()
+                        .items_center()
+                        .gap(self.u(12.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_portal_choice(index, next.to_owned(), cx);
+                        }))
+                        .child(div().flex_1().text_size(self.u(15.0)).child(label))
+                        .child(self.toggle(on)),
+                );
+            } else {
+                let mut choices_row = div().flex().flex_wrap().gap(px(8.0));
+                for (value, text) in options {
+                    let selected = current == value;
+                    let chosen = value.clone();
+                    choices_row = choices_row.child(self.chip_button(
+                        format!("portal-choice:{index}:{value}"),
+                        text,
+                        selected,
+                        cx,
+                        move |this, cx| this.set_portal_choice(index, chosen.clone(), cx),
+                    ));
+                }
+                column = column.child(
+                    div()
+                        .id(format!("portal-choice:{index}"))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(self.caption(label))
+                        .child(choices_row),
+                );
+            }
+        }
+        let grid = self.settings.view == ViewMode::Grid;
+        column = column.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(self.caption("Layout"))
+                .child(
+                    div()
+                        .id("portal-opt-grid")
+                        .min_h(self.u(TOUCH))
+                        .px(self.u(4.0))
+                        .flex()
+                        .items_center()
+                        .gap(self.u(12.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_view(cx)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(self.u(15.0))
+                                .child(say("Grid view")),
+                        )
+                        .child(self.toggle(grid)),
+                ),
+        );
+        self.sheet_body()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(self.sheet_header("Options", cx))
+            .child(column)
+            .child(
+                div().flex().justify_end().child(self.pill(
+                    "portal-options-done",
+                    "Done",
+                    true,
+                    cx,
+                    |this, window, cx| this.close_sheet(window, cx),
+                )),
+            )
+            .into_any_element()
+    }
+
+    fn portal_bar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let directory_select = self.portal.as_ref().is_some_and(|portal| {
+            portal.kind == portal::Kind::OpenFile
+                && portal.options.directory
+                && portal.options.multiple
+        });
+        let selecting = self.selection_mode();
+        let mut bar = glass_group(&self.look)
+            .id("portal-bar")
+            .absolute()
+            .left(px(INSET))
+            .right(px(INSET))
+            .bottom(self.bar_bottom(0.0))
+            .h(px(self.us(40.0) + 16.0))
+            .p(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .overflow_x_scroll()
+            .overflow_hidden()
+            .child(self.pill(
+                "portal-cancel",
+                "Cancel",
+                false,
+                cx,
+                |this, window, _| this.cancel_portal(window),
+            ))
+            .child(self.pill("portal-up", "Up", false, cx, |this, _, cx| {
+                this.go_up(cx)
+            }))
+            .child(self.pill(
+                "portal-new",
+                "New",
+                false,
+                cx,
+                |this, window, cx| this.open_sheet(Sheet::NewFolder, window, cx),
+            ));
+        if directory_select {
+            bar = bar.child(self.pill(
+                "portal-select",
+                if selecting { "Browse" } else { "Select" },
+                false,
+                cx,
+                |this, _, cx| {
+                    if this.selection_mode() {
+                        this.clear_selection();
+                    } else {
+                        this.selecting = true;
+                    }
+                    cx.notify();
+                },
+            ));
+        }
+        bar.child(div().flex_1()).child(self.pill(
+            "portal-accept",
+            self.portal_accept_label(),
+            true,
+            cx,
+            |this, window, cx| this.confirm_portal(window, cx),
+        ))
+    }
+
+    fn confirm_portal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(portal) = self.portal.as_ref() else {
+            return;
+        };
+        let kind = portal.kind;
+        let directory = portal.options.directory;
+        let choices: Vec<(String, String)> = portal
+            .choices
+            .iter()
+            .map(|choice| (choice.spec.id.clone(), choice.selected.clone()))
+            .collect();
+        let files = portal.options.files.clone();
+        let current_filter = if kind == portal::Kind::SaveFiles {
+            None
+        } else {
+            portal.filter.clone()
+        };
+        let save_name = portal
+            .name_input
+            .as_ref()
+            .map(|input| input.read(cx).text().trim().to_owned());
+        let location = self.location.clone();
+        let uris: Vec<String> = match kind {
+            portal::Kind::OpenFile => {
+                let mut dropped = false;
+                let uris: Vec<String> = if directory && !self.selection_mode() {
+                    match &location {
+                        Location::Path(path) => portal::local_uri(path).into_iter().collect(),
+                        _ => Vec::new(),
+                    }
+                } else {
+                    let selected = self.selected_entries();
+                    let mut uris = Vec::new();
+                    for entry in &selected {
+                        match entry_portal_uri(entry) {
+                            Some(uri) => uris.push(uri),
+                            None => dropped = true,
+                        }
+                    }
+                    uris
+                };
+                if uris.is_empty() {
+                    let message = if !directory && dropped {
+                        "Only files on this device can be picked"
+                    } else if directory {
+                        if self.selection_mode() {
+                            "Select a folder first"
+                        } else {
+                            "Choose a folder on this device"
+                        }
+                    } else {
+                        "Choose a file first"
+                    };
+                    self.flash(message, cx);
+                    return;
+                }
+                uris
+            }
+            portal::Kind::SaveFile => {
+                let folder = match &location {
+                    Location::Path(folder) => folder,
+                    _ => {
+                        self.flash("Choose a folder on this device", cx);
+                        return;
+                    }
+                };
+                let name = save_name.unwrap_or_default();
+                if portal::safe_name(&name).is_none() {
+                    self.flash("Enter a file name", cx);
+                    return;
+                }
+                let Some(uri) = portal::local_uri(&folder.join(name)) else {
+                    self.flash("Can't save in this folder", cx);
+                    return;
+                };
+                vec![uri]
+            }
+            portal::Kind::SaveFiles => {
+                let folder = match &location {
+                    Location::Path(folder) => folder,
+                    _ => {
+                        self.flash("Choose a folder on this device", cx);
+                        return;
+                    }
+                };
+                let mut uris = Vec::new();
+                for name in &files {
+                    let Some(safe) = portal::safe_name(name) else {
+                        self.flash("Can't save these files here", cx);
+                        return;
+                    };
+                    let Some(uri) = portal::local_uri(&folder.join(safe)) else {
+                        self.flash("Can't save in this folder", cx);
+                        return;
+                    };
+                    uris.push(uri);
+                }
+                uris
+            }
+        };
+        self.finish_portal(uris, choices, current_filter, window);
+    }
+
+    fn finish_portal(
+        &mut self,
+        uris: Vec<String>,
+        choices: Vec<(String, String)>,
+        current_filter: Option<portal::Filter>,
+        window: &mut Window,
+    ) {
+        let Some(portal) = self.portal.take() else {
+            return;
+        };
+        portal.reply.send(portal::PortalResponse::Selected(portal::Selection {
+            uris,
+            choices,
+            current_filter,
+        }));
+        window.remove_window();
+    }
+
+    fn cancel_portal(&mut self, window: &mut Window) {
+        if let Some(portal) = self.portal.take() {
+            portal.reply.cancel();
+        }
+        window.remove_window();
+    }
+
     // ------------------------------------------------------------ bars
 
     fn top_bar(&self, cx: &mut Context<Self>) -> Div {
         let title: SharedString = if self.pick.is_some() {
             "Choose destination".into()
+        } else if let Some(portal) = &self.portal {
+            if portal.title.trim().is_empty() {
+                portal.kind.default_title().into()
+            } else {
+                portal.title.clone().into()
+            }
         } else {
             self.location.label().into()
         };
@@ -2163,6 +3126,8 @@ impl FilesApp {
             notice.clone()
         } else if let Some(busy) = &self.busy {
             busy.clone()
+        } else if self.portal.is_some() {
+            self.portal_subtitle().into()
         } else if let Some(pick) = &self.pick {
             format!(
                 "{} {} item{} here",
@@ -2174,82 +3139,92 @@ impl FilesApp {
         } else {
             self.location.subtitle().into()
         };
+        let mut title_block = div()
+            .id("top-title")
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(
+                div()
+                    .text_size(self.u(16.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(self.u(11.0))
+                    .text_color(if self.notice.is_some() {
+                        self.accent()
+                    } else {
+                        self.secondary()
+                    })
+                    .truncate()
+                    .child(subtitle),
+            );
+        if self.portal.is_none() {
+            title_block = title_block
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_sheet(Sheet::Location, window, cx)
+                }));
+        }
+        let mut bar = glass_group(&self.look)
+            .size_full()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .child(
+                self.icon_button("top-back", Icon::Back, cx, |this, window, cx| {
+                    this.back(&Back, window, cx)
+                }),
+            )
+            .child(title_block);
+        if self.pick.is_none() {
+            bar = bar.child(self.icon_button(
+                "top-search",
+                Icon::Search,
+                cx,
+                |this, window, cx| {
+                    if this.search_open {
+                        this.close_search(cx);
+                    } else {
+                        this.open_search(window, cx);
+                    }
+                },
+            ));
+            if self.portal.is_some() {
+                bar = bar.child(self.icon_button(
+                    "top-options",
+                    Icon::More,
+                    cx,
+                    |this, window, cx| this.open_sheet(Sheet::PortalOptions, window, cx),
+                ));
+            } else {
+                bar = bar.child(self.icon_button(
+                    "top-more",
+                    Icon::More,
+                    cx,
+                    |this, window, cx| this.open_sheet(Sheet::Menu, window, cx),
+                ));
+            }
+        }
         div()
             .absolute()
             .top(px(self.status_top + INSET))
             .left(px(INSET))
             .right(px(INSET))
             .h(px(GROUP_HEIGHT))
-            .child(
-                glass_group(&self.look)
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(8.))
-                    .child(
-                        self.icon_button("top-back", Icon::Back, cx, |this, window, cx| {
-                            this.back(&Back, window, cx)
-                        }),
-                    )
-                    .child(
-                        div()
-                            .id("top-title")
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_sheet(Sheet::Location, window, cx)
-                            }))
-                            .child(
-                                div()
-                                    .text_size(self.u(16.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(self.u(11.0))
-                                    .text_color(if self.notice.is_some() {
-                                        self.accent()
-                                    } else {
-                                        self.secondary()
-                                    })
-                                    .truncate()
-                                    .child(subtitle),
-                            ),
-                    )
-                    .when(self.pick.is_none(), |bar| {
-                        bar.child(self.icon_button(
-                            "top-search",
-                            Icon::Search,
-                            cx,
-                            |this, window, cx| {
-                                if this.search_open {
-                                    this.close_search(cx);
-                                } else {
-                                    this.open_search(window, cx);
-                                }
-                            },
-                        ))
-                        .child(self.icon_button(
-                            "top-more",
-                            Icon::More,
-                            cx,
-                            |this, window, cx| this.open_sheet(Sheet::Menu, window, cx),
-                        ))
-                    }),
-            )
+            .child(bar)
     }
 
     fn search_bar(&self, cx: &mut Context<Self>) -> Div {
         div()
             .absolute()
-            .top(px(self.triple()))
+            .top(px(self.triple() + self.portal_extra_height()))
             .left(px(INSET))
             .right(px(INSET))
             .h(px(self.us(48.0)))
@@ -2276,6 +3251,9 @@ impl FilesApp {
     /// taller, so it rises from under the screen and the everyday one sinks
     /// away on the same spring, the way Denial's own layers trade places.
     fn bottom_bars(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.portal.is_some() {
+            return vec![self.portal_bar(cx).into_any_element()];
+        }
         let appear = self.select_scale().clamp(0.0, 1.0);
         let mut bars = Vec::new();
         if appear > 0.005 {
@@ -3483,6 +4461,7 @@ impl FilesApp {
                 self.delete_sheet(&entries, permanent, cx)
             }
             Sheet::Location => self.location_sheet(cx),
+            Sheet::PortalOptions => self.portal_options_sheet(cx),
         };
         Some(self.modal(motion::DIM_ALPHA, body, id, cx))
     }
@@ -3510,6 +4489,7 @@ impl Render for FilesApp {
         );
         let content = self.content(window, cx);
         let top = self.top_bar(cx);
+        let portal_rows = self.portal_header_rows(cx);
         let search = self.search_open.then(|| self.search_bar(cx));
         let bars = self.bottom_bars(cx);
         let sheet = self.sheet_layer(cx);
@@ -3524,8 +4504,11 @@ impl Render for FilesApp {
             .font(self.font.clone())
             .text_color(solid(self.look.palette.foreground))
             .child(content)
-            .child(top)
-            .when_some(search, |root, search| root.child(search));
+            .child(top);
+        for row in portal_rows {
+            root = root.child(row);
+        }
+        root = root.when_some(search, |root, search| root.child(search));
         for bar in bars {
             root = root.child(bar);
         }
@@ -3534,6 +4517,71 @@ impl Render for FilesApp {
 }
 
 // ---------------------------------------------------------------- helpers
+
+fn portal_home() -> PathBuf {
+    vfs::home().unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// The `file://` URI of an entry if it names something on this device, as the
+/// portal backend is required to return. Entries on a remote share have no
+/// local URI and are discarded.
+fn entry_portal_uri(entry: &Entry) -> Option<String> {
+    if let Some(path) = &entry.path
+        && let Some(uri) = portal::local_uri(path)
+    {
+        return Some(uri);
+    }
+    portal::normalize_uri(&entry.uri)
+}
+
+/// The folder a picker opens in: the caller's suggestion when it is a real
+/// folder, otherwise the home folder.
+fn portal_start_dir(kind: &portal::Kind, options: &portal::Options) -> PathBuf {
+    let suggested: Option<PathBuf> = match kind {
+        portal::Kind::SaveFile => options
+            .current_file
+            .as_deref()
+            .and_then(|file| file.parent())
+            .filter(|parent| parent.is_dir())
+            .map(PathBuf::from)
+            .or_else(|| options.current_folder.clone().filter(|folder| folder.is_dir())),
+        _ => options
+            .current_folder
+            .clone()
+            .filter(|folder| folder.is_dir()),
+    };
+    suggested.unwrap_or_else(portal_home)
+}
+
+/// The filename a SaveFile picker starts with.
+fn portal_save_name(options: &portal::Options, _filter: Option<&portal::Filter>) -> String {
+    if let Some(name) = options.current_name.as_deref()
+        && let Some(safe) = portal::safe_name(name.trim())
+    {
+        return safe.to_owned();
+    }
+    options
+        .current_file
+        .as_deref()
+        .and_then(|file| file.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .and_then(|name| portal::safe_name(&name).map(|safe| safe.to_owned()))
+        .unwrap_or_default()
+}
+
+fn window_options(cx: &App, title: SharedString) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(540.), px(1100.)), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_background: WindowBackgroundAppearance::Transparent,
+        titlebar: Some(TitlebarOptions {
+            title: Some(title),
+            ..Default::default()
+        }),
+        app_id: Some("io.github.coffeecode3d.Files".into()),
+        ..Default::default()
+    }
+}
 
 fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
@@ -3599,7 +4647,18 @@ fn settings_version() -> String {
 }
 
 fn main() {
-    let initial = std::env::args().nth(1);
+    let mut service = false;
+    let mut initial: Option<String> = None;
+    for arg in std::env::args().skip(1) {
+        if arg == "--service" {
+            service = true;
+        } else if arg.starts_with('-') {
+            // Unknown flags are ignored so a launcher can pass desktop-entry
+            // placeholders or debugging switches harmlessly.
+        } else if initial.is_none() {
+            initial = Some(arg);
+        }
+    }
     application()
         .with_assets(icons::Assets)
         .run(move |cx: &mut App| {
@@ -3610,25 +4669,47 @@ fn main() {
             ]);
             denial_look_gpui::input::bind_keys(cx);
 
-            let bounds = Bounds::centered(None, size(px(540.), px(1100.)), cx);
-            let opened = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_background: WindowBackgroundAppearance::Transparent,
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Files".into()),
-                        ..Default::default()
-                    }),
-                    app_id: Some("io.github.coffeecode3d.Files".into()),
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    let initial = initial.clone();
-                    cx.new(move |cx| FilesApp::new(window, cx, initial))
-                },
-            );
-            opened.detach();
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
-            cx.activate(true);
+            if service {
+                // D-Bus activation starts us with no windows. Stay alive while
+                // there are none so the next portal request can open a picker.
+                cx.set_quit_mode(gpui::QuitMode::Explicit);
+                let (requests_tx, requests_rx) =
+                    async_channel::unbounded::<portal::PortalRequest>();
+                portal::spawn(requests_tx);
+                cx.spawn(async move |cx| {
+                    while let Ok(request) = requests_rx.recv().await {
+                        let title: SharedString = if request.title.trim().is_empty() {
+                            request.kind.default_title().to_owned().into()
+                        } else {
+                            request.title.clone().into()
+                        };
+                        let options = cx.update(|cx| window_options(cx, title));
+                        let opened = cx
+                            .open_window(options, move |window, cx| {
+                                cx.new(|cx| FilesApp::new_portal(window, cx, request))
+                            })
+                            .await;
+                        if let Ok(handle) = opened {
+                            // Bring the picker in front of the app that asked
+                            // for it; the service itself has no other windows.
+                            let _ = handle.update(cx, |_, window, _| window.activate_window());
+                            cx.update(|cx| cx.activate(true));
+                        }
+                    }
+                })
+                .detach();
+            } else {
+                cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
+                let initial = initial.clone();
+                let opened = cx.open_window(
+                    window_options(cx, "Files".into()),
+                    move |window, cx| {
+                        let initial = initial.clone();
+                        cx.new(move |cx| FilesApp::new(window, cx, initial))
+                    },
+                );
+                opened.detach();
+                cx.activate(true);
+            }
         });
 }

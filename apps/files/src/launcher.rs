@@ -180,7 +180,7 @@ fn detect_mime(entry: &Entry) -> String {
     mime_from_name(&entry.name)
 }
 
-fn mime_from_name(name: &str) -> String {
+pub fn mime_from_name(name: &str) -> String {
     if name.starts_with('.') && !name[1..].contains('.') {
         return "text/plain".to_owned();
     }
