@@ -514,18 +514,6 @@ fn run_gio(args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Opens `uri` with whatever handles it, without waiting for it.
-pub fn open(uri: &str) -> Result<(), String> {
-    Command::new("gio")
-        .args(["open", uri])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("gio: {error}"))
-}
-
 /// Copies each entry into `destination`, a folder. GIO copies one file at a
 /// time, so folders are walked here and recreated on the other side.
 pub fn copy_entries(sources: &[Entry], destination: &str) -> Result<(), String> {

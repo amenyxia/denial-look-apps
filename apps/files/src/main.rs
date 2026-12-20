@@ -3,6 +3,7 @@
 
 mod config;
 mod icons;
+mod launcher;
 mod thumbs;
 mod vfs;
 
@@ -40,6 +41,11 @@ const PAD: f32 = 14.0;
 /// go to the shell.
 const BAR_LIFT: f32 = 80.0;
 const GRID_GAP: f32 = 10.0;
+/// A finger rests this long before the hold starts to fill in, so a quick
+/// tap never starts the selection animation.
+const HOLD_DELAY: f32 = 0.3;
+/// From touch-down to selection.
+const HOLD_TOTAL: f32 = 0.65;
 
 actions!(files, [Back]);
 
@@ -83,6 +89,10 @@ enum Sheet {
     Rename(Entry),
     Properties(Entry),
     Share,
+    OpenWith {
+        entry: Entry,
+        handlers: launcher::Handlers,
+    },
     ConfirmDelete {
         entries: Vec<Entry>,
         permanent: bool,
@@ -100,6 +110,7 @@ impl Sheet {
             Sheet::Rename(_) => "rename-sheet",
             Sheet::Properties(_) => "properties-sheet",
             Sheet::Share => "share-sheet",
+            Sheet::OpenWith { .. } => "openwith-sheet",
             Sheet::ConfirmDelete { .. } => "delete-sheet",
             Sheet::Location => "location-sheet",
         }
@@ -172,6 +183,14 @@ pub struct FilesApp {
     /// Select mode arriving or leaving, for its little rise.
     select_spring: Spring,
     selection_shown: bool,
+    /// Folder content settling in after a tap into a folder.
+    page_spring: Spring,
+    /// Which way the last folder came in: from the right or the left.
+    nav_dir: f32,
+    /// When the current folder started arriving, to replay a slow load.
+    nav_started: Option<Instant>,
+    /// The first folder is simply there; later ones slide in.
+    booted: bool,
 
     sheet: Option<Sheet>,
     overlay: Option<Tween>,
@@ -209,6 +228,7 @@ impl FilesApp {
             .unwrap_or_else(|| Location::Path(vfs::home().unwrap_or_else(|| PathBuf::from("/"))));
 
         let select_spring = look.spring(springs::SNAPPY, 0.0);
+        let page_spring = look.spring(springs::GENTLE, 1.0);
         let mut view = Self {
             look,
             font,
@@ -237,6 +257,10 @@ impl FilesApp {
             row_bounds: Rc::new(RefCell::new(HashMap::new())),
             select_spring,
             selection_shown: false,
+            page_spring,
+            nav_dir: 1.0,
+            nav_started: None,
+            booted: false,
             sheet: None,
             overlay: None,
             closing: None,
@@ -315,6 +339,18 @@ impl FilesApp {
     }
 
     fn navigate(&mut self, location: Location, push: bool, cx: &mut Context<Self>) {
+        let animate = self.booted;
+        self.booted = true;
+        if animate {
+            let now = Instant::now();
+            self.nav_dir = if push { 1.0 } else { -1.0 };
+            self.page_spring.jump(0.0);
+            self.page_spring.set_target(1.0, now);
+            self.nav_started = Some(now);
+        } else {
+            self.page_spring.jump(1.0);
+            self.nav_started = None;
+        }
         if push {
             self.history.truncate(self.history_at);
             self.history.push(self.location.clone());
@@ -372,6 +408,17 @@ impl FilesApp {
                     }
                 }
                 this.refresh_visible();
+                if this
+                    .nav_started
+                    .take()
+                    .is_some_and(|started| started.elapsed() > Duration::from_millis(180))
+                {
+                    // The loading placeholder already settled; give the
+                    // folder itself its own entrance.
+                    let now = Instant::now();
+                    this.page_spring.jump(0.0);
+                    this.page_spring.set_target(1.0, now);
+                }
                 this.start_thumbs(cx);
                 cx.notify();
             })
@@ -504,18 +551,75 @@ impl FilesApp {
         }
         if entry.is_dir {
             self.navigate(Location::from_entry(entry), true, cx);
-        } else if let Err(error) = vfs::open(&entry.uri) {
-            self.flash(error, cx);
+        } else {
+            self.open_file(entry, cx);
         }
     }
 
-    fn long_press(&mut self, entry: &Entry, cx: &mut Context<Self>) {
-        if self.pick.is_some() {
-            return;
-        }
-        self.selecting = true;
-        self.selection.insert(entry.uri.clone());
-        cx.notify();
+    /// Opens a file with its default app; if the kind has no handler (or
+    /// it would not start), asks which app to use instead.
+    fn open_file(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        let entry = entry.clone();
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { launcher::open(&entry) })
+                .await;
+            match result {
+                Ok(launcher::OpenResult::Opened) => {}
+                Ok(launcher::OpenResult::Choose { entry, handlers }) => {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.generation == generation && this.sheet.is_none() {
+                            this.open_sheet(Sheet::OpenWith { entry, handlers }, window, cx);
+                        }
+                    });
+                }
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| this.flash(error, cx));
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Shows every app that can open this file, default marked, for a
+    /// one-off alternative to the default.
+    fn choose_app(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        let entry = entry.clone();
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let (entry, handlers) = cx
+                .background_spawn(async move {
+                    let handlers = launcher::resolve(&entry);
+                    (entry, handlers)
+                })
+                .await;
+            if handlers.apps.is_empty() && handlers.others.is_empty() {
+                let _ = this.update(cx, |this, cx| this.flash("No app can open this file", cx));
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.generation == generation && this.sheet.is_none() {
+                    this.open_sheet(Sheet::OpenWith { entry, handlers }, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Launches one app from the chooser for this one file.
+    fn open_with(&mut self, entry: &Entry, app: &launcher::AppEntry, cx: &mut Context<Self>) {
+        let uri = entry.uri.clone();
+        let path = app.path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { launcher::launch(&path, &uri) })
+                .await;
+            if let Err(error) = result {
+                let _ = this.update(cx, |this, cx| this.flash(error, cx));
+            }
+        })
+        .detach();
     }
 
     /// A finger went down at `position`: remember the row under it and, if it
@@ -580,7 +684,14 @@ impl FilesApp {
             .as_ref()
             .filter(|(uri, _)| uri == &entry.uri)
             .map(|(_, started)| {
-                ease_out_cubic((started.elapsed().as_secs_f32() / 0.65).clamp(0.0, 1.0))
+                let elapsed = started.elapsed().as_secs_f32();
+                if elapsed <= HOLD_DELAY {
+                    0.0
+                } else {
+                    ease_out_cubic(
+                        ((elapsed - HOLD_DELAY) / (HOLD_TOTAL - HOLD_DELAY)).clamp(0.0, 1.0),
+                    )
+                }
             })
             .unwrap_or(0.0)
     }
@@ -1673,7 +1784,7 @@ impl FilesApp {
         let selecting = self.selection_mode();
         let progress = self.press_progress(entry);
         let for_tap = entry.clone();
-        let for_press = entry.clone();
+        let press_fill = control_fill(&self.look);
         let row_map = self.row_bounds.clone();
         let bounds_uri = entry.uri.clone();
         div()
@@ -1692,10 +1803,10 @@ impl FilesApp {
                     0.16 * self.select_scale(),
                 ))
             })
+            .active(move |row| row.bg(press_fill))
             .on_click(
                 cx.listener(move |this, event, window, cx| this.tap(&for_tap, event, window, cx)),
             )
-            .on_aux_click(cx.listener(move |this, _, _, cx| this.long_press(&for_press, cx)))
             .when(progress > 0.0, |row| {
                 row.child(
                     div()
@@ -1750,7 +1861,6 @@ impl FilesApp {
         let selecting = self.selection_mode();
         let progress = self.press_progress(entry);
         let for_tap = entry.clone();
-        let for_press = entry.clone();
         let row_map = self.row_bounds.clone();
         let bounds_uri = entry.uri.clone();
         div()
@@ -1760,10 +1870,10 @@ impl FilesApp {
             .flex_col()
             .gap(self.u(5.0))
             .cursor_pointer()
+            .active(move |cell| cell.opacity(0.72))
             .on_click(
                 cx.listener(move |this, event, window, cx| this.tap(&for_tap, event, window, cx)),
             )
-            .on_aux_click(cx.listener(move |this, _, _, cx| this.long_press(&for_press, cx)))
             .child(
                 canvas(
                     move |bounds, _, _| {
@@ -1905,12 +2015,19 @@ impl FilesApp {
         // The list keeps its own viewport between the bars: a List's item
         // hitboxes sit above later siblings, so content must not run under
         // the bottom group or taps there would open rows instead of buttons.
+        // New folder content enters on a gentle spring: it slides in from
+        // the side it came from, settles up into place and fades up.
+        let enter = self.page_spring.value().clamp(0.0, 1.0);
+        let pending = 1.0 - enter;
+        let dx = self.nav_dir * self.us(30.0) * pending;
+        let dy = self.us(10.0) * pending;
         let area = div()
             .absolute()
-            .left_0()
-            .right_0()
-            .top(px(top))
-            .bottom(px(bottom));
+            .left(px(dx))
+            .right(px(-dx))
+            .top(px(top + dy))
+            .bottom(px(bottom - dy))
+            .opacity(0.25 + 0.75 * enter);
         if self.location == Location::Network {
             return area.child(self.network_page(window, cx)).into_any_element();
         }
@@ -2178,6 +2295,14 @@ impl FilesApp {
 
     fn selection_bar(&self, cx: &mut Context<Self>, appear: f32) -> Stateful<Div> {
         let one = self.selection.len() == 1;
+        let single_file = if one {
+            self.entries
+                .iter()
+                .find(|entry| self.selection.contains(&entry.uri) && !entry.is_dir)
+                .cloned()
+        } else {
+            None
+        };
         let rise = (1.0 - appear) * motion::BOTTOM_TRAVEL;
         let actions = div()
             .id("selection-actions")
@@ -2186,6 +2311,15 @@ impl FilesApp {
             .gap(px(8.))
             .overflow_x_scroll()
             .overflow_hidden()
+            .when_some(single_file, |bar, file| {
+                bar.child(self.pill(
+                    "sel-openwith",
+                    "Open with",
+                    false,
+                    cx,
+                    move |this, _, cx| this.choose_app(&file, cx),
+                ))
+            })
             .child(self.pill("sel-all", "All", false, cx, |this, _, cx| {
                 this.selection = this.visible.iter().map(|entry| entry.uri.clone()).collect();
                 this.selecting = true;
@@ -2330,6 +2464,14 @@ impl FilesApp {
     fn menu_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
         let selection = self.selection_mode();
         let one = self.selection.len() == 1;
+        let single_file = if one && selection {
+            self.entries
+                .iter()
+                .find(|entry| self.selection.contains(&entry.uri) && !entry.is_dir)
+                .cloned()
+        } else {
+            None
+        };
         let clipboard = self.clipboard.is_some();
         let trash = self.location == Location::Trash;
         self.sheet_body()
@@ -2340,13 +2482,20 @@ impl FilesApp {
             .child(
                 self.sheet_column()
                     .when(selection, |list| {
-                        list.child(self.action_row(
-                            "menu-copy",
-                            "Copy",
-                            false,
-                            cx,
-                            |this, _, cx| this.copy_selection(cx),
-                        ))
+                        list.when_some(single_file, |list, file| {
+                            list.child(self.action_row(
+                                "menu-open-with",
+                                "Open with",
+                                false,
+                                cx,
+                                move |this, _, cx| this.choose_app(&file, cx),
+                            ))
+                        })
+                        .child(
+                            self.action_row("menu-copy", "Copy", false, cx, |this, _, cx| {
+                                this.copy_selection(cx)
+                            }),
+                        )
                         .child(self.action_row(
                             "menu-copy-to",
                             "Copy to…",
@@ -2956,6 +3105,142 @@ impl FilesApp {
             .into_any_element()
     }
 
+    fn open_with_sheet(
+        &self,
+        entry: &Entry,
+        handlers: &launcher::Handlers,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let default_id = handlers.default.as_ref().map(|app| app.id.clone());
+        let mut list = div()
+            .id("openwith-apps")
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .flex()
+            .flex_col()
+            .gap(px(2.));
+        if handlers.apps.is_empty() {
+            list = list.child(
+                div()
+                    .pb(px(6.0))
+                    .text_size(self.u(12.0))
+                    .text_color(self.secondary())
+                    .child(say("No app is registered for this kind of file. Pick one:")),
+            );
+            for app in handlers.others.clone() {
+                list = list.child(self.app_row(entry, app, false, cx));
+            }
+        } else {
+            for app in handlers.apps.clone() {
+                let is_default = default_id.as_deref() == Some(app.id.as_str());
+                list = list.child(self.app_row(entry, app, is_default, cx));
+            }
+        }
+        self.sheet_body()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(self.sheet_header("Open with", cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(self.entry_art(entry, 40.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(self.u(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(entry.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.u(11.0))
+                                    .text_color(self.secondary())
+                                    .truncate()
+                                    .child(handlers.mime.clone()),
+                            ),
+                    ),
+            )
+            .child(list)
+            .child(div().flex().justify_end().child(self.pill(
+                "openwith-cancel",
+                "Cancel",
+                false,
+                cx,
+                |this, window, cx| this.close_sheet(window, cx),
+            )))
+            .into_any_element()
+    }
+
+    fn app_row(
+        &self,
+        entry: &Entry,
+        app: launcher::AppEntry,
+        default: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let pick_entry = entry.clone();
+        let pick_app = app.clone();
+        div()
+            .id(format!("openwith:{}", app.id))
+            .min_h(self.u(TOUCH))
+            .px(self.u(10.0))
+            .flex()
+            .items_center()
+            .gap(self.u(10.0))
+            .rounded(self.u(10.0))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.close_sheet(window, cx);
+                this.open_with(&pick_entry, &pick_app, cx);
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .size(self.u(32.0))
+                    .rounded(self.u(9.0))
+                    .bg(control_fill(&self.look))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Icon::Apps, self.u(18.0), self.ink())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(self.u(15.0))
+                    .truncate()
+                    .child(app.name),
+            )
+            .when(default, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .h(self.u(24.0))
+                        .px(self.u(8.0))
+                        .rounded_full()
+                        .bg(denial_look_gpui::color(self.look.accent, 0.16))
+                        .flex()
+                        .items_center()
+                        .text_size(self.u(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(self.accent())
+                        .child(say("Default")),
+                )
+            })
+    }
+
     fn properties_sheet(&self, entry: &Entry, cx: &mut Context<Self>) -> AnyElement {
         let mut rows: Vec<(&'static str, String)> = vec![
             (
@@ -3062,11 +3347,12 @@ impl FilesApp {
                     .flex()
                     .gap(px(8.))
                     .child(
-                        self.pill("props-open", "Open", false, cx, move |this, _, cx| {
+                        self.pill("props-open", "Open", false, cx, move |this, window, cx| {
+                            this.close_sheet(window, cx);
                             if open.is_dir {
                                 this.navigate(Location::from_entry(&open), true, cx);
-                            } else if let Err(error) = vfs::open(&open.uri) {
-                                this.flash(error, cx);
+                            } else {
+                                this.open_file(&open, cx);
                             }
                         }),
                     )
@@ -3192,6 +3478,7 @@ impl FilesApp {
             Sheet::Rename(_) => self.input_sheet("Rename", "Rename", cx),
             Sheet::Properties(entry) => self.properties_sheet(&entry, cx),
             Sheet::Share => self.share_sheet(cx),
+            Sheet::OpenWith { entry, handlers } => self.open_with_sheet(&entry, &handlers, cx),
             Sheet::ConfirmDelete { entries, permanent } => {
                 self.delete_sheet(&entries, permanent, cx)
             }
@@ -3212,12 +3499,14 @@ impl Render for FilesApp {
                 .set_target(if shown { 1.0 } else { 0.0 }, now);
         }
         self.select_spring.advance(now);
+        self.page_spring.advance(now);
         denial_look_gpui::motion::drive(
             window,
             self.overlay.is_some()
                 || self.closing.is_some()
                 || self.press.is_some()
-                || !self.select_spring.at_rest(),
+                || !self.select_spring.at_rest()
+                || !self.page_spring.at_rest(),
         );
         let content = self.content(window, cx);
         let top = self.top_bar(cx);
