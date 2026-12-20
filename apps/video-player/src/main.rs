@@ -613,10 +613,19 @@ impl VideoApp {
                                 return;
                             }
                             let width = f32::from(bounds.size.width);
+                            let height = f32::from(bounds.size.height);
                             let from_left =
                                 f32::from(event.start_position.x) - f32::from(bounds.origin.x);
-                            let started_on_bar =
-                                width > 0.0 && from_left >= 0.0 && from_left <= width;
+                            let from_top =
+                                f32::from(event.start_position.y) - f32::from(bounds.origin.y);
+                            // Both axes: the bar runs across the screen, so an
+                            // x-only check would let a touch anywhere claim it.
+                            let started_on_bar = width > 0.0
+                                && height > 0.0
+                                && from_left >= 0.0
+                                && from_left <= width
+                                && from_top >= 0.0
+                                && from_top <= height;
 
                             match event.phase {
                                 TouchPhase::Started => {
