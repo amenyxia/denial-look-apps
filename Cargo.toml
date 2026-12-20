@@ -1,8 +1,10 @@
 [workspace]
 members = [
     "apps/audio-share",
+    "apps/calculator",
     "apps/clockwork",
     "apps/files",
+    "apps/text-editor",
     "apps/gallery",
     "apps/video-player",
 ]

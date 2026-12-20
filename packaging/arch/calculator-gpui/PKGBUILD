@@ -1,0 +1,19 @@
+# Maintainer: coffeecode3d
+# Prebuilt package; build with ../build-repo.sh after `cargo build --release`.
+pkgname=calculator-gpui
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="Calculator with a live result, parentheses, percent and history"
+arch=('aarch64')
+url="https://github.com/coffeecode3d/denial-look-apps"
+license=('GPL-3.0-or-later')
+depends=('libxkbcommon' 'gcc-libs')
+source=()
+
+package() {
+  install -Dm755 "$startdir/calculator-gpui" "$pkgdir/usr/lib/calculator-gpui/calculator-gpui"
+  install -Dm644 "$startdir/io.github.coffeecode3d.Calculator.desktop" \
+    "$pkgdir/usr/share/applications/io.github.coffeecode3d.Calculator.desktop"
+  install -Dm644 "$startdir/io.github.coffeecode3d.Calculator.png" \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/io.github.coffeecode3d.Calculator.png"
+}

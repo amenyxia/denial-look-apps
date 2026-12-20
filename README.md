@@ -9,9 +9,11 @@ the same icons, motion and typography.
 | App | Icon | What it does |
 | --- | --- | --- |
 | [`audio-share`](apps/audio-share) | <img src="docs/icons/audio-share.png" width="48" alt="Audio Share icon"> | Client for [Audio Share](https://github.com/mkckr0/audio-share): listens to a server's audio over the network, with MPRIS so Denial's media card and lock screen control it. |
+| [`calculator`](apps/calculator) | <img src="docs/icons/calculator.png" width="48" alt="Calculator icon"> | Calculator with a safe expression evaluator, live results, parentheses, percent and persistent history. |
 | [`clockwork`](apps/clockwork) | <img src="docs/icons/clockwork.png" width="48" alt="Clockwork icon"> | Clocks, alarms with a background daemon, timer and stopwatch. |
 | [`files`](apps/files) | <img src="docs/icons/files.png" width="48" alt="Files icon"> | File manager for local folders, network shares and the trash, with thumbnails and a destination picker. |
 | [`gallery`](apps/gallery) | <img src="docs/icons/gallery.png" width="48" alt="Gallery icon"> | Photo gallery for the pictures in `~/Pictures`: albums, favorites, a full-screen viewer with pinch zoom and swipes, and a built-in editor with marker, pen, shapes, crop, rotate and copies. |
+| [`text-editor`](apps/text-editor) | <img src="docs/icons/text-editor.png" width="48" alt="Text Editor icon"> | Code editor with syntax highlighting for 18 languages, line numbers, IME input, undo/redo and a built-in file browser. |
 | [`video-player`](apps/video-player) | <img src="docs/icons/video.png" width="48" alt="Video icon"> | Video player with a libmpv backend and a GPUI frontend: local files and network URLs, touch controls, scrubbing and preferences. |
 
 ## Screenshots
@@ -23,6 +25,10 @@ the same icons, motion and typography.
 | Files | Gallery | Gallery editor |
 | --- | --- | --- |
 | <img src="docs/screenshots/files.png" width="220" alt="Files"> | <img src="docs/screenshots/gallery.png" width="220" alt="Gallery"> | <img src="docs/screenshots/gallery-editor.png" width="220" alt="Gallery editor"> |
+
+| Calculator | Text Editor |
+| --- | --- |
+| <img src="docs/screenshots/calculator.png" width="220" alt="Calculator"> | <img src="docs/screenshots/text-editor.png" width="220" alt="Text Editor"> |
 
 | Video |
 | --- |
@@ -45,7 +51,7 @@ Then install the collection or any individual app:
 
 ```sh
 sudo pacman -Syu denial-look-apps
-# or: audio-share-gpui, clockwork, files-gpui, gallery-gpui, video-player-gpui
+# or: audio-share-gpui, calculator-gpui, clockwork, files-gpui, gallery-gpui, text-editor-gpui, video-player-gpui
 ```
 
 If an app was previously installed by hand, its old unowned files are in the
@@ -77,9 +83,11 @@ git apply ../denial-look-apps/patches/gpui-touch-pinch.patch
 cd ..
 
 cargo build --release -p audio-share-gpui
+cargo build --release -p calculator-gpui
 cargo build --release -p clockwork
 cargo build --release -p files-gpui
 cargo build --release -p gallery-gpui
+cargo build --release -p text-editor-gpui
 cargo build --release -p video-player-gpui
 ```
 
@@ -112,6 +120,8 @@ Each app keeps its own license:
 
 - Audio Share: Apache-2.0 (it speaks the protocol of the Apache-2.0
   [Audio Share](https://github.com/mkckr0/audio-share) project)
+- Calculator: GPL-3.0-or-later (it links Denial's GPL toolkit)
 - Clockwork: GPL-3.0-or-later (it links Denial's GPL toolkit)
 - Files: GPL-3.0-or-later (it links Denial's GPL toolkit)
 - Gallery: GPL-3.0-or-later (it links Denial's GPL toolkit)
+- Text Editor: GPL-3.0-or-later (it links Denial's GPL toolkit)

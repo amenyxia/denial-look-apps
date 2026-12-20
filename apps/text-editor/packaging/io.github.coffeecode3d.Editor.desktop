@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Text Editor
+Comment=Code editor with syntax highlighting, line numbers and a file browser
+Exec=/usr/lib/text-editor-gpui/text-editor-gpui %U
+Icon=io.github.coffeecode3d.Editor
+Terminal=false
+Categories=Utility;TextEditor;Development;
+MimeType=text/plain;text/x-rust;text/x-python;text/x-javascript;application/json;application/x-yaml;text/x-markdown;text/x-csrc;text/x-c++src;text/x-go;text/x-java;text/x-shellscript;text/x-makefile;text/x-desktop;
+Keywords=editor;text;code;source;programming;highlight;
+StartupNotify=true

@@ -3,11 +3,11 @@
 pkgname=denial-look-apps
 pkgver=0.4.0
 pkgrel=1
-pkgdesc="All Denial Look apps: Audio Share, Clockwork, Files, Gallery and Video"
+pkgdesc="All Denial Look apps: Audio Share, Calculator, Clockwork, Files, Gallery, Text Editor and Video"
 arch=('aarch64')
 url="https://github.com/coffeecode3d/denial-look-apps"
 license=('GPL-3.0-or-later')
-depends=('audio-share-gpui' 'clockwork' 'files-gpui' 'gallery-gpui' 'video-player-gpui')
+depends=('audio-share-gpui' 'calculator-gpui' 'clockwork' 'files-gpui' 'gallery-gpui' 'text-editor-gpui' 'video-player-gpui')
 source=()
 
 package() {

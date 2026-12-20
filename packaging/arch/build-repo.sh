@@ -21,7 +21,7 @@ if [[ $(id -u) -eq 0 ]]; then
   exit 1
 fi
 
-for required in audio-share-gpui clockwork files-gpui gallery-gpui video-player-gpui; do
+for required in audio-share-gpui calculator-gpui clockwork files-gpui gallery-gpui text-editor-gpui video-player-gpui; do
   if [[ ! -x "$bin/$required" ]]; then
     echo "build-repo.sh: missing $bin/$required (build the workspace first)" >&2
     exit 1
@@ -58,6 +58,10 @@ package audio-share-gpui \
   "$apps/audio-share/packaging/io.github.mkckr0.AudioShare.desktop" \
   "$apps/audio-share/packaging/io.github.mkckr0.AudioShare.png" \
   "$apps/audio-share/LICENSE"
+package calculator-gpui \
+  "$bin/calculator-gpui" \
+  "$apps/calculator/packaging/io.github.coffeecode3d.Calculator.desktop" \
+  "$apps/calculator/packaging/io.github.coffeecode3d.Calculator.png"
 package clockwork \
   "$bin/clockwork" \
   "$apps/clockwork/packaging/io.github.coffeecode3d.Clockwork.desktop" \
@@ -76,6 +80,10 @@ package gallery-gpui \
   "$bin/gallery-gpui" \
   "$apps/gallery/packaging/io.github.coffeecode3d.Gallery.desktop" \
   "$apps/gallery/packaging/io.github.coffeecode3d.Gallery.png"
+package text-editor-gpui \
+  "$bin/text-editor-gpui" \
+  "$apps/text-editor/packaging/io.github.coffeecode3d.Editor.desktop" \
+  "$apps/text-editor/packaging/io.github.coffeecode3d.Editor.png"
 package video-player-gpui \
   "$bin/video-player-gpui" \
   "$apps/video-player/packaging/io.github.coffeecode3d.Video.desktop" \

@@ -1,0 +1,19 @@
+# Maintainer: coffeecode3d
+# Prebuilt package; build with ../build-repo.sh after `cargo build --release`.
+pkgname=text-editor-gpui
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="Text editor with syntax highlighting, line numbers and a file browser"
+arch=('aarch64')
+url="https://github.com/coffeecode3d/denial-look-apps"
+license=('GPL-3.0-or-later')
+depends=('libxkbcommon' 'gcc-libs')
+source=()
+
+package() {
+  install -Dm755 "$startdir/text-editor-gpui" "$pkgdir/usr/lib/text-editor-gpui/text-editor-gpui"
+  install -Dm644 "$startdir/io.github.coffeecode3d.Editor.desktop" \
+    "$pkgdir/usr/share/applications/io.github.coffeecode3d.Editor.desktop"
+  install -Dm644 "$startdir/io.github.coffeecode3d.Editor.png" \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/io.github.coffeecode3d.Editor.png"
+}
