@@ -3,6 +3,7 @@ members = [
     "apps/audio-share",
     "apps/clockwork",
     "apps/files",
+    "apps/gallery",
     "apps/video-player",
 ]
 resolver = "3"

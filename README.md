@@ -11,6 +11,7 @@ the same icons, motion and typography.
 | [`audio-share`](apps/audio-share) | Client for [Audio Share](https://github.com/mkckr0/audio-share): listens to a server's audio over the network, with MPRIS so Denial's media card and lock screen control it. |
 | [`clockwork`](apps/clockwork) | Clocks, alarms with a background daemon, timer and stopwatch. |
 | [`files`](apps/files) | File manager for local folders, network shares and the trash, with thumbnails and a destination picker. |
+| [`gallery`](apps/gallery) | Photo gallery for the pictures in `~/Pictures`: albums, favorites, and a full-screen viewer with pinch zoom and swipes between photos. |
 | [`video-player`](apps/video-player) | Video player with a libmpv backend and a GPUI frontend: local files and network URLs, touch controls, scrubbing and preferences. |
 
 ## Building
@@ -24,11 +25,13 @@ git clone https://github.com/denialwm/gpui gpui-ashare
 cd gpui-ashare
 git apply ../denial-look-apps/patches/gpui-subsurface.patch
 git apply ../denial-look-apps/patches/gpui-text-input-panel.patch
+git apply ../denial-look-apps/patches/gpui-touch-pinch.patch
 cd ..
 
 cargo build --release -p audio-share-gpui
 cargo build --release -p clockwork
 cargo build --release -p files-gpui
+cargo build --release -p gallery-gpui
 cargo build --release -p video-player-gpui
 ```
 
@@ -39,7 +42,11 @@ Wayland surface and lets an app create a subsurface), so a patched GPUI still
 works for every other GPUI app. The text-input panel patch binds
 text-input-v3 at version 2 and sends `show_input_panel`/`hide_input_panel`
 on request, which Denial's phone compositor needs before it raises the
-on-screen keyboard for a tapped text field.
+on-screen keyboard for a tapped text field. The touch pinch patch teaches
+GPUI's touch recognizer two-finger pinch: a second finger landing during a
+single-finger gesture cancels it and reports the pair's spreading as
+`PinchEvent`s, so `.on_pinch` works on a touchscreen like it does on a
+trackpad.
 
 Rust 1.100 or newer, a Wayland session, `alsa-lib` (Audio Share links
 libasound) and `mpv` (Video links libmpv) are required. The workspace
@@ -59,3 +66,4 @@ Each app keeps its own license:
   [Audio Share](https://github.com/mkckr0/audio-share) project)
 - Clockwork: GPL-3.0-or-later (it links Denial's GPL toolkit)
 - Files: GPL-3.0-or-later (it links Denial's GPL toolkit)
+- Gallery: GPL-3.0-or-later (it links Denial's GPL toolkit)

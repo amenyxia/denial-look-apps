@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Gallery
+Comment=Browse and view the photos in your Pictures folder
+Exec=/usr/lib/gallery/gallery-gpui %U
+Icon=io.github.coffeecode3d.Gallery
+Terminal=false
+Categories=Graphics;Photography;Viewer;
+MimeType=image/jpeg;image/png;image/webp;image/gif;image/bmp;image/tiff;
+Keywords=gallery;photos;pictures;viewer;images;
+StartupNotify=true
