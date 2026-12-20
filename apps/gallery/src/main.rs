@@ -6,6 +6,7 @@
 mod config;
 mod icons;
 mod photos;
+mod trash;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -15,14 +16,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use config::Settings;
 use denial_look::mobile::{CONTENT_EDGE, GESTURE_INSET, GROUP_HEIGHT, ISLAND_GAP};
-use denial_look::{INSET, Look, Spring, Tween, ease_in, ease_out_cubic, lerp, motion, springs};
+use denial_look::palette::DESTRUCTIVE;
+use denial_look::{
+    INSET, Look, Spring, Tween, ease_in, ease_out_cubic, lerp, motion, springs,
+};
 use denial_look_gpui::{
     Icon, Item, backing, chip, control_fill, glass_group, grid_row, grid_rows, icon, island,
     island_list, list_state, modal_layer, modal_sheet, say, solid,
 };
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Div, ElementId, Focusable, Font,
-    FontWeight, Hsla, KeyBinding, ListState, ObjectFit, Pixels, Render, SharedString,
+    AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Div, ElementId, Entity, Focusable,
+    Font, FontWeight, Hsla, KeyBinding, ListState, ObjectFit, Pixels, Point, Render, SharedString,
     Stateful, Subscription, TitlebarOptions, TouchDragEvent, TouchPhase, Window,
     WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, canvas, div, img, point,
     prelude::*, px, size,
@@ -38,6 +42,13 @@ const CHIP_ROW: f32 = 34.0;
 /// Between tiles.
 const TILE_GAP: f32 = 6.0;
 const TILE_RADIUS: f32 = 14.0;
+/// Selection bar height, and how far it sinks while hidden.
+const SELECT_BAR: f32 = 56.0;
+/// A finger rests this long before the hold starts to fill in, so a quick
+/// tap never starts the selection animation.
+const HOLD_DELAY: f32 = 0.3;
+/// From touch-down to selecting the photo.
+const HOLD_TOTAL: f32 = 0.65;
 /// How far a photo zooms on a double tap, and the most a pinch may go.
 const ZOOM: f32 = 2.5;
 const ZOOM_MAX: f32 = 4.0;
@@ -149,8 +160,25 @@ pub struct GalleryApp {
     viewer_open: Option<Tween>,
     viewer_close: Option<Tween>,
     info: Option<Info>,
+    /// The trash confirmation sheet is up.
+    confirm_trash: bool,
     overlay: Option<Tween>,
     closing: Option<Tween>,
+
+    /// The album chip row's scroll position.
+    chips_scroll: gpui::ScrollHandle,
+    /// Selected photos while choosing several to trash, by photo id.
+    selecting: bool,
+    selection: HashSet<String>,
+    /// The tile under a finger, and when it went down: holding it selects.
+    press: Option<(String, Instant)>,
+    /// The tile a hold already selected: its click is not an open.
+    suppressed: Option<String>,
+    /// Select mode arriving or leaving, for its little rise.
+    select_spring: Spring,
+    select_shown: bool,
+    /// A short message over the grid, and when it went up.
+    notice: Option<(SharedString, Instant)>,
 
     /// A photo named on the command line, opened once the scan finds it.
     pending_open: Option<PathBuf>,
@@ -189,6 +217,7 @@ impl GalleryApp {
         }
 
         let page_spring = look.spring(springs::GENTLE, 0.0);
+        let select_spring = look.spring(springs::SNAPPY, 0.0);
         let mut view = Self {
             look,
             font,
@@ -214,8 +243,17 @@ impl GalleryApp {
             viewer_open: None,
             viewer_close: None,
             info: None,
+            confirm_trash: false,
             overlay: None,
             closing: None,
+            chips_scroll: gpui::ScrollHandle::new(),
+            selecting: false,
+            selection: HashSet::new(),
+            press: None,
+            suppressed: None,
+            select_spring,
+            select_shown: false,
+            notice: None,
             pending_open,
             page_spring,
             _subscriptions: subscriptions,
@@ -262,6 +300,9 @@ impl GalleryApp {
     /// Reads `~/Pictures` (or the folder given on the command line) in the
     /// background, then shows what it found.
     fn scan(&mut self, cx: &mut Context<Self>) {
+        self.clear_selection();
+        self.press = None;
+        self.suppressed = None;
         self.generation += 1;
         let generation = self.generation;
         let root = self.root.clone();
@@ -321,12 +362,14 @@ impl GalleryApp {
     fn select_album(&mut self, album: Option<String>, favorites: bool, cx: &mut Context<Self>) {
         self.album = album;
         self.favorites_only = favorites;
+        self.clear_selection();
         self.refresh_visible();
         cx.notify();
     }
 
     fn toggle_favorites(&mut self, cx: &mut Context<Self>) {
         self.favorites_only = !self.favorites_only;
+        self.clear_selection();
         self.refresh_visible();
         cx.notify();
     }
@@ -341,6 +384,263 @@ impl GalleryApp {
             self.refresh_visible();
         }
         cx.notify();
+    }
+
+    // -------------------------------------------------------- selection
+
+    fn selection_mode(&self) -> bool {
+        self.selecting || !self.selection.is_empty()
+    }
+
+    fn clear_selection(&mut self) {
+        self.selection.clear();
+        self.selecting = false;
+    }
+
+    fn toggle_selected(&mut self, id: &str) {
+        if !self.selection.remove(id) {
+            self.selection.insert(id.to_owned());
+        }
+        self.selecting = true;
+    }
+
+    fn selected_photos(&self) -> Vec<Photo> {
+        self.photos
+            .iter()
+            .filter(|photo| self.selection.contains(&photo.id()))
+            .cloned()
+            .collect()
+    }
+
+    fn tap_photo(&mut self, id: &str, index: usize, cx: &mut Context<Self>) {
+        self.press = None;
+        if self.suppressed.take().as_deref() == Some(id) {
+            return;
+        }
+        if self.selection_mode() {
+            self.toggle_selected(id);
+            cx.notify();
+        } else {
+            self.open_viewer(index, cx);
+        }
+    }
+
+    /// A finger went down at `position`: remember the tile under it and, if
+    /// it rests there, enter selection mode with that photo chosen. The
+    /// platform's own long press is unreliable on touch, so the app times the
+    /// hold itself.
+    fn press_at(&mut self, position: Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        self.suppressed = None;
+        if self.sheet_open() || self.viewer.is_some() {
+            self.press = None;
+            return;
+        }
+        let id = self
+            .cell_bounds
+            .borrow()
+            .iter()
+            .find(|(_, bounds)| bounds.contains(&position))
+            .map(|(id, _)| id.clone());
+        let Some(id) = id else {
+            self.press = None;
+            return;
+        };
+        if !self.photos.iter().any(|photo| photo.id() == id) {
+            self.press = None;
+            return;
+        }
+        self.press = Some((id.clone(), Instant::now()));
+        cx.notify();
+        let hold = Duration::from_millis((HOLD_TOTAL * 1000.0) as u64);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(hold).await;
+            this.update(cx, |this, cx| {
+                if this
+                    .press
+                    .as_ref()
+                    .is_some_and(|(pressed, _)| *pressed == id)
+                    && this.photos.iter().any(|photo| photo.id() == id)
+                {
+                    this.press = None;
+                    this.suppressed = Some(id.clone());
+                    this.selecting = true;
+                    this.selection.insert(id);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn press_move(
+        &mut self,
+        start: Point<gpui::Pixels>,
+        position: Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let dx = f32::from(position.x - start.x);
+        let dy = f32::from(position.y - start.y);
+        if (dx * dx + dy * dy).sqrt() > 5.0 && self.press.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn press_end(&mut self, cx: &mut Context<Self>) {
+        if self.press.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn cancel_press(&mut self, cx: &mut Context<Self>) {
+        if self.press.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// How far the hold under this tile got, 0 to 1, for its fill.
+    fn press_progress(&self, id: &str) -> f32 {
+        self.press
+            .as_ref()
+            .filter(|(pressed, _)| pressed == id)
+            .map(|(_, started)| {
+                let elapsed = started.elapsed().as_secs_f32();
+                if elapsed <= HOLD_DELAY {
+                    0.0
+                } else {
+                    ease_out_cubic(
+                        ((elapsed - HOLD_DELAY) / (HOLD_TOTAL - HOLD_DELAY)).clamp(0.0, 1.0),
+                    )
+                }
+            })
+            .unwrap_or(0.0)
+    }
+
+    /// A canvas over the grid that listens to raw touch: down starts a hold,
+    /// moving off cancels it, scrolling under a still finger cancels it, and
+    /// lifting without the hold finishing still clicks the tile.
+    fn press_layer(&self, view: Entity<Self>) -> impl IntoElement {
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let scroll_view = view.clone();
+                let lifted = view.clone();
+                window.on_mouse_event(move |event: &TouchDragEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let _ = view.update(cx, |this, cx| match event.phase {
+                        TouchPhase::Started => this.press_at(event.position, cx),
+                        TouchPhase::Moved => {
+                            this.press_move(event.start_position, event.position, cx)
+                        }
+                        TouchPhase::Ended | TouchPhase::Cancelled => this.press_end(cx),
+                    });
+                });
+                // The grid scrolling under a still finger ends the hold too.
+                window.on_mouse_event(move |_: &gpui::ScrollEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ = scroll_view.update(cx, |this, cx| this.cancel_press(cx));
+                    }
+                });
+                // And a finger lifting always ends it, even if the touch's own
+                // end went to a view that has since been rebuilt.
+                window.on_mouse_event(move |_: &gpui::MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ = lifted.update(cx, |this, cx| this.cancel_press(cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn ask_trash(&mut self, cx: &mut Context<Self>) {
+        if self.selection.is_empty() || self.sheet_open() {
+            return;
+        }
+        self.info = None;
+        self.confirm_trash = true;
+        self.overlay = Some(self.look.tween(motion::IN));
+        self.closing = None;
+        cx.notify();
+    }
+
+    fn flash(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let text = text.into();
+        self.notice = Some((text.clone(), Instant::now()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            this.update(cx, |this, cx| {
+                if this
+                    .notice
+                    .as_ref()
+                    .is_some_and(|(shown, _)| shown == &text)
+                {
+                    this.notice = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn trash_selected(&mut self, cx: &mut Context<Self>) {
+        let selected = self.selected_photos();
+        if selected.is_empty() {
+            return;
+        }
+        if self.sheet_open() && self.closing.is_none() {
+            self.closing = Some(self.look.tween(motion::OUT));
+            self.overlay = None;
+        }
+        let ids: HashSet<String> = selected.iter().map(Photo::id).collect();
+        let paths: Vec<PathBuf> = selected.iter().map(|photo| photo.path.clone()).collect();
+        let count = ids.len();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { trash::trash(&paths) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.clear_selection();
+                        this.press = None;
+                        this.suppressed = None;
+                        this.photos.retain(|photo| !ids.contains(&photo.id()));
+                        for id in &ids {
+                            this.thumbs.remove(id);
+                            this.pending.remove(id);
+                        }
+                        this.albums = photos::albums_for(&this.photos);
+                        if let Some(album) = &this.album
+                            && !this.albums.iter().any(|candidate| &candidate.name == album)
+                        {
+                            this.album = None;
+                        }
+                        this.refresh_visible();
+                        this.flash(
+                            format!(
+                                "Moved {count} photo{} to Trash",
+                                if count == 1 { "" } else { "s" }
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.flash(format!("Couldn't trash: {error}"), cx);
+                        this.scan(cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Makes a tile's thumbnail if it is missing, once, in the background.
@@ -394,8 +694,11 @@ impl GalleryApp {
         self.viewer_open = Some(self.look.tween(motion::IN));
         self.viewer_close = None;
         self.info = None;
+        self.confirm_trash = false;
         self.overlay = None;
         self.closing = None;
+        self.press = None;
+        self.suppressed = None;
         cx.notify();
     }
 
@@ -577,13 +880,14 @@ impl GalleryApp {
     fn open_info(&mut self, photo: Photo, cx: &mut Context<Self>) {
         let dimensions = photos::dimensions(&photo.path);
         self.info = Some(Info { photo, dimensions });
+        self.confirm_trash = false;
         self.overlay = Some(self.look.tween(motion::IN));
         self.closing = None;
         cx.notify();
     }
 
     fn sheet_open(&self) -> bool {
-        self.info.is_some()
+        self.info.is_some() || self.confirm_trash
     }
 
     fn appear(&self, now: Instant) -> f32 {
@@ -595,7 +899,7 @@ impl GalleryApp {
     }
 
     fn close_sheet(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.info.is_none() || self.closing.is_some() {
+        if !self.sheet_open() || self.closing.is_some() {
             return;
         }
         self.closing = Some(self.look.tween(motion::OUT));
@@ -604,10 +908,15 @@ impl GalleryApp {
     }
 
     fn back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
-        if self.info.is_some() {
+        if self.sheet_open() {
             self.close_sheet(window, cx);
         } else if self.viewer.is_some() {
             self.close_viewer(cx);
+        } else if self.selection_mode() {
+            self.clear_selection();
+            self.press = None;
+            self.suppressed = None;
+            cx.notify();
         } else {
             window.remove_window();
         }
@@ -620,6 +929,7 @@ impl GalleryApp {
             self.closing = None;
             self.overlay = None;
             self.info = None;
+            self.confirm_trash = false;
         }
         if self.overlay.is_some_and(|tween| !tween.running(now)) {
             self.overlay = None;
@@ -674,6 +984,8 @@ impl GalleryApp {
 
     fn animating(&self, now: Instant) -> bool {
         !self.page_spring.at_rest()
+            || !self.select_spring.at_rest()
+            || self.press.is_some()
             || self.overlay.is_some_and(|tween| tween.running(now))
             || self.closing.is_some_and(|tween| tween.running(now))
             || self.viewer_open.is_some_and(|tween| tween.running(now))
@@ -788,6 +1100,44 @@ impl GalleryApp {
             .child(say(label))
     }
 
+    fn trash_pill(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        on: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let label = label.into();
+        let ink = solid(0xFFFFFF);
+        let mut button = div()
+            .id(id)
+            .h(px(40.))
+            .flex_none()
+            .px(px(14.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .bg(solid(DESTRUCTIVE))
+            .text_color(ink)
+            .text_size(px(14.))
+            .font_weight(FontWeight::MEDIUM)
+            .whitespace_nowrap()
+            .child(icon(Icon::Delete, px(17.), ink))
+            .child(say(label));
+        if enabled {
+            button = button.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                on(this, cx);
+                cx.notify();
+            }));
+        } else {
+            button = button.opacity(0.4);
+        }
+        button
+    }
+
     fn chip_button(
         &self,
         id: impl Into<ElementId>,
@@ -817,14 +1167,26 @@ impl GalleryApp {
     }
 
     fn top_bar(&self, cx: &mut Context<Self>) -> Div {
-        let title: SharedString = if self.favorites_only && self.album.is_none() {
+        let selecting = self.selection_mode();
+        let title: SharedString = if selecting {
+            "Select photos".into()
+        } else if self.favorites_only && self.album.is_none() {
             "Favorites".into()
         } else if let Some(album) = &self.album {
             album.clone().into()
         } else {
             "Gallery".into()
         };
-        let subtitle: SharedString = if self.loading {
+        let subtitle: SharedString = if let Some((notice, _)) = &self.notice {
+            notice.clone()
+        } else if selecting {
+            let count = self.selection.len();
+            if count == 0 {
+                "Tap photos to choose".into()
+            } else {
+                format!("{count} selected").into()
+            }
+        } else if self.loading {
             "Reading Pictures…".into()
         } else if let Some(error) = &self.error {
             error.clone().into()
@@ -837,12 +1199,14 @@ impl GalleryApp {
             .into()
         };
         let title_color = self.ink();
-        let subtitle_color = if self.error.is_some() {
+        let subtitle_color = if self.notice.is_some() || (selecting && !self.selection.is_empty()) {
+            self.accent()
+        } else if !selecting && self.error.is_some() {
             self.error_color()
         } else {
             self.secondary()
         };
-        glass_group(&self.look)
+        let mut bar = glass_group(&self.look)
             .absolute()
             .top(px(self.status_top + INSET))
             .left(px(INSET))
@@ -852,9 +1216,12 @@ impl GalleryApp {
             .flex()
             .items_center()
             .gap(px(6.))
-            .child(self.icon_button("gallery-back", Glyph::Builtin(Icon::Back), cx, |_, window, _| {
-                window.remove_window()
-            }))
+            .child(self.icon_button(
+                "gallery-back",
+                Glyph::Builtin(Icon::Back),
+                cx,
+                |this, window, cx| this.back(&Back, window, cx),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -877,14 +1244,29 @@ impl GalleryApp {
                             .truncate()
                             .child(subtitle),
                     ),
-            )
-            .child(self.icon_button_toggled(
+            );
+        if selecting {
+            bar = bar.child(self.icon_button(
+                "gallery-clear-selection",
+                Glyph::Builtin(Icon::Close),
+                cx,
+                |this, _, cx| {
+                    this.clear_selection();
+                    this.press = None;
+                    this.suppressed = None;
+                    cx.notify();
+                },
+            ));
+        } else {
+            bar = bar.child(self.icon_button_toggled(
                 "gallery-favorites",
                 Glyph::Builtin(Icon::Heart),
                 self.favorites_only,
                 cx,
                 |this, cx| this.toggle_favorites(cx),
-            ))
+            ));
+        }
+        bar
     }
 
     fn chips(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -900,7 +1282,8 @@ impl GalleryApp {
             .items_center()
             .gap(px(6.))
             .overflow_x_scroll()
-            .overflow_hidden();
+            .overflow_y_hidden()
+            .track_scroll(&self.chips_scroll);
         row = row.child(self.chip_button(
             "chip-all",
             "All",
@@ -936,15 +1319,19 @@ impl GalleryApp {
 
     fn content(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let enter = self.page_spring.value().clamp(0.0, 1.0);
+        let select = self.select_spring.value().clamp(0.0, 1.0);
         let top = self.triple() + CHIP_ROW + ISLAND_GAP;
         let area = div()
             .absolute()
             .left_0()
             .right_0()
             .top(px(top + (1.0 - enter) * 10.0))
-            .bottom(px(GESTURE_INSET + INSET))
+            .bottom(px(GESTURE_INSET
+                + INSET
+                + select * (SELECT_BAR + ISLAND_GAP)))
             .opacity(0.2 + 0.8 * enter);
         self.cell_bounds.borrow_mut().clear();
+        let view = cx.entity();
         area.child(island_list(
             &self.list,
             &self.look,
@@ -958,6 +1345,7 @@ impl GalleryApp {
                 Item::apart(this.grid_row(row, cx))
             },
         ))
+        .child(self.press_layer(view))
         .into_any_element()
     }
 
@@ -982,10 +1370,17 @@ impl GalleryApp {
         self.ensure_thumb(&photo, cx);
         let thumb = self.thumbs.get(&id).cloned();
         let favorite = self.settings.favorites.contains(&id);
+        let selecting = self.selection_mode();
+        let selected = self.selection.contains(&id);
+        let select_scale = self.select_spring.value().clamp(0.0, 1.2);
+        let progress = self.press_progress(&id);
         let bounds_map = self.cell_bounds.clone();
         let key = id.clone();
+        let tap_id = id.clone();
         let fill = control_fill(&self.look);
         let secondary = self.secondary();
+        let accent = self.accent();
+        let on_accent = solid(self.look.on_accent);
         let heart = solid(0xFFFFFF);
         let radius = px(TILE_RADIUS);
 
@@ -1024,6 +1419,51 @@ impl GalleryApp {
             .absolute()
             .inset_0(),
         );
+        if progress > 0.0 {
+            cell = cell.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(denial_look_gpui::color(self.look.accent, 0.28 * progress)),
+            );
+        }
+        if selected {
+            cell = cell.child(
+                div()
+                    .absolute()
+                    .top(px(1.5))
+                    .left(px(1.5))
+                    .right(px(1.5))
+                    .bottom(px(1.5))
+                    .rounded(px(TILE_RADIUS - 1.5))
+                    .border(px(2.5))
+                    .border_color(accent)
+                    .bg(denial_look_gpui::color(self.look.accent, 0.14)),
+            );
+        }
+        if selecting {
+            let scale = motion::APPEAR_FROM + (1.0 - motion::APPEAR_FROM) * select_scale;
+            let mut badge = div()
+                .absolute()
+                .top(px(6.))
+                .right(px(6.))
+                .size(px(24.0 * scale))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center();
+            if selected {
+                badge = badge
+                    .bg(accent)
+                    .child(icon(Icon::Read, px(14.0 * scale), on_accent));
+            } else {
+                badge = badge
+                    .bg(denial_look_gpui::color(0x000000, 0.32))
+                    .border(px(1.5))
+                    .border_color(denial_look_gpui::color(0xFFFFFF, 0.85));
+            }
+            cell = cell.child(badge);
+        }
         if favorite {
             cell = cell.child(
                 div()
@@ -1039,7 +1479,9 @@ impl GalleryApp {
                     .child(icons::icon(AppIcon::HeartFilled, px(12.), heart)),
             );
         }
-        cell.on_click(cx.listener(move |this, _, _, cx| this.open_viewer(index, cx)))
+        cell.on_click(cx.listener(move |this, _, _, cx| {
+            this.tap_photo(&tap_id, index, cx)
+        }))
     }
 
     fn empty_state(&self, cx: &mut Context<Self>) -> Div {
@@ -1251,7 +1693,153 @@ impl GalleryApp {
             .into_any_element()
     }
 
+    fn trash_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.selected_photos();
+        let count = selected.len();
+        let names: Vec<String> = selected.iter().take(5).map(|photo| photo.name.clone()).collect();
+        let extra = count.saturating_sub(names.len());
+        self.sheet_body()
+            .flex()
+            .flex_col()
+            .gap(px(ISLAND_GAP))
+            .child(self.sheet_header("Move to Trash?", cx))
+            .child(
+                island(&self.look)
+                    .p(px(PAD))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .child(say(format!(
+                                "{count} photo{}",
+                                if count == 1 { "" } else { "s" }
+                            ))),
+                    )
+                    .children(names.into_iter().map(|name| {
+                        div()
+                            .text_size(px(13.))
+                            .text_color(self.secondary())
+                            .truncate()
+                            .child(name)
+                    }))
+                    .when(extra > 0, |card| {
+                        card.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(self.secondary())
+                                .child(format!("and {extra} more")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(self.secondary())
+                            .child(say("You can restore them from Files › Trash.")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(self.pill("trash-cancel", "Cancel", false, cx, |this, window, cx| {
+                        this.close_sheet(window, cx)
+                    }))
+                    .child(self.trash_pill("trash-confirm", "Trash", true, cx, |this, cx| {
+                        this.trash_selected(cx)
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn selection_bar(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let appear = self.select_spring.value().clamp(0.0, 1.0);
+        if appear <= 0.005 {
+            return None;
+        }
+        let count = self.selection.len();
+        let visible_ids: Vec<String> = self
+            .visible
+            .iter()
+            .filter_map(|&ix| self.photos.get(ix).map(Photo::id))
+            .collect();
+        let all = !visible_ids.is_empty()
+            && visible_ids.iter().all(|id| self.selection.contains(id));
+        let rise = (1.0 - appear) * motion::BOTTOM_TRAVEL;
+        let label: SharedString = if count == 0 {
+            "Tap photos to choose".into()
+        } else {
+            format!("{count} selected").into()
+        };
+        Some(
+            glass_group(&self.look)
+                .id("selection-bar")
+                .absolute()
+                .left(px(INSET))
+                .right(px(INSET))
+                .bottom(px(GESTURE_INSET + INSET - rise))
+                .h(px(SELECT_BAR))
+                .px(px(8.))
+                .opacity(appear)
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(self.pill(
+                    "selection-all",
+                    if all { "None" } else { "All" },
+                    false,
+                    cx,
+                    move |this, _, cx| {
+                        if all {
+                            this.selection.clear();
+                        } else {
+                            for id in &visible_ids {
+                                this.selection.insert(id.clone());
+                            }
+                        }
+                        this.selecting = true;
+                        cx.notify();
+                    },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(if count > 0 {
+                                    self.accent()
+                                } else {
+                                    self.secondary()
+                                })
+                                .truncate()
+                                .child(say(label)),
+                        ),
+                )
+                .child(self.trash_pill(
+                    "selection-trash",
+                    "Trash",
+                    count > 0,
+                    cx,
+                    |this, cx| this.ask_trash(cx),
+                ))
+                .child(self.pill("selection-done", "Done", true, cx, |this, _, cx| {
+                    this.clear_selection();
+                    this.press = None;
+                    this.suppressed = None;
+                    cx.notify();
+                })),
+        )
+    }
+
     fn sheet_layer(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if self.confirm_trash {
+            let body = self.trash_sheet(cx);
+            return Some(self.modal(motion::DIM_ALPHA, body, "trash-sheet", cx));
+        }
         let info = self.info.clone()?;
         let body = self.info_sheet(&info, cx);
         Some(self.modal(motion::DIM_ALPHA, body, "info-sheet", cx))
@@ -1598,12 +2186,19 @@ impl Render for GalleryApp {
         let viewport = window.viewport_size();
         self.viewport = (f32::from(viewport.width), f32::from(viewport.height));
         let now = Instant::now();
+        let shown = self.selection_mode();
+        if shown != self.select_shown {
+            self.select_shown = shown;
+            self.select_spring.set_target(if shown { 1.0 } else { 0.0 }, now);
+        }
+        self.select_spring.advance(now);
         self.advance(now);
         denial_look_gpui::motion::drive(window, self.animating(now));
 
         let content = self.content(cx);
         let top = self.top_bar(cx);
         let chips = self.chips(cx);
+        let selection = self.selection_bar(cx);
         let viewer = self.viewer_layer(window, cx);
         let sheet = self.sheet_layer(cx);
 
@@ -1620,6 +2215,7 @@ impl Render for GalleryApp {
             .child(content)
             .child(top)
             .child(chips);
+        root = root.when_some(selection, |root, bar| root.child(bar));
         root = root.when_some(viewer, |root, viewer| root.child(viewer));
         root.when_some(sheet, |root, sheet| root.child(sheet))
     }

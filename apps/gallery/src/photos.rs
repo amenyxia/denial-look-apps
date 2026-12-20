@@ -204,6 +204,27 @@ pub fn scan(root: &Path) -> Library {
     }
 }
 
+/// The albums of `photos`, ordered by their latest photo, then by name.
+pub fn albums_for(photos: &[Photo]) -> Vec<Album> {
+    let mut albums: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+    for photo in photos {
+        let bucket = albums.entry(photo.album.clone()).or_insert((0, 0));
+        bucket.0 += 1;
+        bucket.1 = bucket.1.max(photo.modified.unwrap_or(0));
+    }
+    let mut list: Vec<(String, usize, u64)> = albums
+        .into_iter()
+        .map(|(name, (count, latest))| (name, count, latest))
+        .collect();
+    list.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+    });
+    list.into_iter()
+        .map(|(name, count, _)| Album { name, count })
+        .collect()
+}
+
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     image::image_dimensions(path).ok()
 }
