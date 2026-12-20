@@ -4,6 +4,8 @@
 //! materials.
 
 mod config;
+mod doc;
+mod editor;
 mod icons;
 mod photos;
 mod trash;
@@ -15,6 +17,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use config::Settings;
+use editor::Editor;
 use denial_look::mobile::{CONTENT_EDGE, GESTURE_INSET, GROUP_HEIGHT, ISLAND_GAP};
 use denial_look::palette::DESTRUCTIVE;
 use denial_look::{
@@ -164,6 +167,7 @@ pub struct GalleryApp {
     confirm_trash: bool,
     overlay: Option<Tween>,
     closing: Option<Tween>,
+    editor: Option<Editor>,
 
     /// The album chip row's scroll position.
     chips_scroll: gpui::ScrollHandle,
@@ -246,6 +250,7 @@ impl GalleryApp {
             confirm_trash: false,
             overlay: None,
             closing: None,
+            editor: None,
             chips_scroll: gpui::ScrollHandle::new(),
             selecting: false,
             selection: HashSet::new(),
@@ -431,7 +436,7 @@ impl GalleryApp {
     /// hold itself.
     fn press_at(&mut self, position: Point<gpui::Pixels>, cx: &mut Context<Self>) {
         self.suppressed = None;
-        if self.sheet_open() || self.viewer.is_some() {
+        if self.sheet_open() || self.viewer.is_some() || self.editor.is_some() {
             self.press = None;
             return;
         }
@@ -908,6 +913,10 @@ impl GalleryApp {
     }
 
     fn back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.is_some() {
+            self.editor_back(cx);
+            return;
+        }
         if self.sheet_open() {
             self.close_sheet(window, cx);
         } else if self.viewer.is_some() {
@@ -924,6 +933,7 @@ impl GalleryApp {
 
     /// Moves every animation on to `now` and settles the ones that finished.
     fn advance(&mut self, now: Instant) {
+        self.editor_advance(now);
         self.page_spring.advance(now);
         if self.closing.is_some_and(|tween| !tween.running(now)) {
             self.closing = None;
@@ -984,6 +994,7 @@ impl GalleryApp {
 
     fn animating(&self, now: Instant) -> bool {
         !self.page_spring.at_rest()
+            || self.editor_animating(now)
             || !self.select_spring.at_rest()
             || self.press.is_some()
             || self.overlay.is_some_and(|tween| tween.running(now))
@@ -2096,11 +2107,8 @@ impl GalleryApp {
         opacity: f32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let zoomed = self
-            .viewer
-            .as_ref()
-            .is_some_and(|viewer| viewer.zoom.target() > 1.05);
         let for_info = photo.clone();
+        let for_edit = photo.clone();
         glass_group(&self.look)
             .id("viewer-bottom")
             .absolute()
@@ -2122,11 +2130,11 @@ impl GalleryApp {
                 |this, cx| this.step(-1, cx),
             ))
             .child(self.viewer_button(
-                "viewer-zoom",
-                Glyph::Builtin(if zoomed { Icon::Minus } else { Icon::Plus }),
+                "viewer-edit",
+                Glyph::App(AppIcon::Edit),
                 true,
                 cx,
-                |this, cx| this.toggle_zoom(cx),
+                move |this, cx| this.open_editor(for_edit.clone(), cx),
             ))
             .child(self.viewer_button(
                 "viewer-info",
@@ -2199,8 +2207,14 @@ impl Render for GalleryApp {
         let top = self.top_bar(cx);
         let chips = self.chips(cx);
         let selection = self.selection_bar(cx);
-        let viewer = self.viewer_layer(window, cx);
-        let sheet = self.sheet_layer(cx);
+        let editing = self.editor.is_some();
+        let viewer = if editing {
+            None
+        } else {
+            self.viewer_layer(window, cx)
+        };
+        let sheet = if editing { None } else { self.sheet_layer(cx) };
+        let editor = self.editor_layer(cx);
 
         let mut root = div()
             .id("gallery-root")
@@ -2217,7 +2231,8 @@ impl Render for GalleryApp {
             .child(chips);
         root = root.when_some(selection, |root, bar| root.child(bar));
         root = root.when_some(viewer, |root, viewer| root.child(viewer));
-        root.when_some(sheet, |root, sheet| root.child(sheet))
+        root = root.when_some(sheet, |root, sheet| root.child(sheet));
+        root.when_some(editor, |root, editor| root.child(editor))
     }
 }
 
