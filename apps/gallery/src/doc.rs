@@ -292,7 +292,11 @@ pub fn arrow_polylines(from: (f32, f32), to: (f32, f32), width: f32) -> [Vec<(f3
     }
     let ux = dx / length;
     let uy = dy / length;
-    let head = (width * 4.0 + length * 0.16).clamp(width * 3.0, length * 0.45);
+    // The head grows with the stroke and the arrow, but can never be
+    // longer than the arrow itself: a short drag has to stay an arrow.
+    let max_head = (length * 0.45).max(0.0);
+    let min_head = (width * 3.0).min(max_head);
+    let head = (width * 4.0 + length * 0.16).clamp(min_head, max_head);
     let angle = 0.5f32;
     let (sin, cos) = angle.sin_cos();
     let wing = |sign: f32| {

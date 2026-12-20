@@ -1050,8 +1050,13 @@ fn stroke_polyline(
     if points.is_empty() || width <= 0.0 {
         return;
     }
-    if points.len() == 1 {
-        fill_circle(window, points[0], width * 0.5, color);
+    let first = points[0];
+    let degenerate = points.iter().all(|p| {
+        (f32::from(p.x) - f32::from(first.x)).abs() < 0.01
+            && (f32::from(p.y) - f32::from(first.y)).abs() < 0.01
+    });
+    if points.len() == 1 || degenerate {
+        fill_circle(window, first, width * 0.5, color);
         return;
     }
     let mut builder = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
